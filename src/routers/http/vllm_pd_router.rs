@@ -11,6 +11,7 @@ use super::pd_types::{
     StagePricing,
 };
 use super::router::{hold_request_load_until_body_done, prepare_error_status, RequestLoadGuard};
+use super::sse::FrameScanner;
 use super::usage_merge;
 use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, ServiceType};
 use crate::backend::preprocess::{ADAPTER_FIELDS, NAMED_LORA_FIELD};
@@ -21,8 +22,11 @@ use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::{
     kv_aware_ops, AffinityKey, LoadBalancingPolicy, PolicyRegistry, WorkerTokenInputs,
 };
-use crate::program_scheduling::ProgramIdentity;
+use crate::program_scheduling::{ProgramIdentity, ScheduleError};
 use crate::routers::{header_utils, RouterTrait, WorkerManagement};
+use crate::scaling::contract::{Attribution, Outcome};
+use crate::scaling::frames::{prompt_measure, DecodeFrameTap, PromptMeasure};
+use crate::scaling::ingress::{self, RequestHandle};
 use async_trait::async_trait;
 use axum::{
     body::Body,
@@ -31,7 +35,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
-use futures_util::StreamExt;
+use futures_util::{future::Either, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Once, RwLock};
@@ -88,6 +92,45 @@ fn program_unavailable(
 ) -> Response {
     completion.finish(false);
     (StatusCode::SERVICE_UNAVAILABLE, message.to_string()).into_response()
+}
+
+/// The Program API returns a 429 for queue timeout. Keep the typed cause
+/// while the scheduler still distinguishes it from an upstream stage denial.
+pub(super) async fn observe_program_wait<T>(
+    future: impl std::future::Future<Output = Result<T, ScheduleError>>,
+) -> Result<T, ScheduleError> {
+    ingress::observe_wait(future).await.inspect_err(|error| {
+        if let Some(handle) = ingress::current() {
+            handle.outcome(match error {
+                ScheduleError::QueueTimeout => Outcome::Timeout,
+                ScheduleError::NoTargets | ScheduleError::InvalidIdentity(_) => {
+                    Outcome::OtherFailure
+                }
+            });
+        }
+    })
+}
+
+pub(super) fn observe_stage_status(status: StatusCode, stage: Attribution) {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        if let Some(handle) = ingress::current() {
+            handle.outcome(Outcome::CapacityRejected(stage));
+        }
+    }
+}
+
+fn observe_prefill_send(attempt: &PdAttempt, request: &Value) {
+    if let Some(handle) = ingress::current() {
+        match attempt
+            .observed_prompt_tokens()
+            .map(PromptMeasure::Tokens)
+            .unwrap_or_else(|| prompt_measure(request))
+        {
+            PromptMeasure::Tokens(n) => handle.offer_exact(n),
+            PromptMeasure::Bytes(n) => handle.offer_bytes(n),
+            PromptMeasure::Unknown => handle.offer_unknown(),
+        }
+    }
 }
 
 /// vLLM PD Router that extends PdRouterBase with vLLM-specific request handling
@@ -382,22 +425,48 @@ fn response_with_body(
         .map_err(|error| format!("Failed to build Decode response: {error}"))
 }
 
+/// Use the same frame boundaries as the existing cached-usage rewriter.
+pub(super) fn decode_frame_tap(
+    handle: RequestHandle,
+    echo: bool,
+) -> DecodeFrameTap<impl FnMut(&[u8]) -> Option<usize>> {
+    let mut scanner = FrameScanner::default();
+    DecodeFrameTap::new(handle, echo, move |bytes| scanner.frame_end(bytes))
+}
+
+pub(super) fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
 /// Rewrite successful SSE responses; relay all other streams unchanged.
 fn finalize_decode_stream(
     decode_response: reqwest::Response,
     prefill_response_json: Option<&Value>,
     path: &str,
+    echo: bool,
 ) -> Result<Response, String> {
     let status = decode_response.status();
     let is_encoded = response_is_encoded(decode_response.headers());
     let mut headers = header_utils::preserve_response_headers(decode_response.headers());
     headers.remove(http::header::CONTENT_LENGTH);
-    let is_sse = headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"));
+    let is_sse = is_event_stream(&headers);
     let stream = decode_response.bytes_stream();
+    let stream = match ingress::current().filter(|_| status.is_success()) {
+        Some(handle) if is_sse && !is_encoded => {
+            handle.stream_started();
+            Either::Left(decode_frame_tap(handle, echo).attach(stream))
+        }
+        handle => {
+            if let Some(handle) = handle {
+                handle.indeterminate();
+            }
+            Either::Right(stream)
+        }
+    };
     let body = if status.is_success()
         && pd_cached_tokens::is_supported_path(path)
         && is_sse
@@ -414,7 +483,7 @@ fn finalize_decode_stream(
     response_with_body(status, &headers, body)
 }
 
-fn response_is_encoded(headers: &HeaderMap) -> bool {
+pub(super) fn response_is_encoded(headers: &HeaderMap) -> bool {
     headers
         .get_all(http::header::CONTENT_ENCODING)
         .iter()
@@ -1658,14 +1727,14 @@ impl VllmPDRouter {
                 .map(|worker| pd_program_adapter::worker_target(&worker))
                 .collect::<Vec<_>>()
         };
-        let completion = match runtime
-            .acquire(headers, &request, path, &decode_targets)
-            .await
-        {
-            Ok(Some(completion)) => completion,
-            Ok(None) => return None,
-            Err(error) => return Some(pd_program_adapter::error_response(error)),
-        };
+        let completion =
+            match observe_program_wait(runtime.acquire(headers, &request, path, &decode_targets))
+                .await
+            {
+                Ok(Some(completion)) => completion,
+                Ok(None) => return None,
+                Err(error) => return Some(pd_program_adapter::error_response(error)),
+            };
         // Transfer addresses and block IDs can only come from registered engines.
         if let Some(object) = request.as_object_mut() {
             object.remove("kv_transfer_params");
@@ -1767,7 +1836,7 @@ impl VllmPDRouter {
                 "No feasible registered P/D pair",
             ));
         };
-        let permit = match runtime.reserve_prefill(&prefill_id).await {
+        let permit = match observe_program_wait(runtime.reserve_prefill(&prefill_id)).await {
             Ok(permit) => permit,
             Err(error) => {
                 completion.finish(false);
@@ -2110,6 +2179,7 @@ impl VllmPDRouter {
         RouterMetrics::record_pd_prefill_request(prefill_http);
         RouterMetrics::record_pd_decode_request(decode_http);
         if !decode_response.status().is_success() {
+            observe_stage_status(decode_response.status(), Attribution::Decode);
             RouterMetrics::record_pd_decode_error(decode_http);
         }
         let is_streaming = request
@@ -2122,7 +2192,12 @@ impl VllmPDRouter {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
         if is_streaming {
-            finalize_decode_stream(decode_response, prefill_response_json, path)
+            finalize_decode_stream(
+                decode_response,
+                prefill_response_json,
+                path,
+                request.get("echo") == Some(&Value::Bool(true)),
+            )
         } else {
             let status = decode_response.status();
             let headers = decode_response.headers().clone();
@@ -2533,6 +2608,7 @@ impl VllmPDRouter {
         prefill_request_builder =
             dp_utils::add_dp_rank_header(prefill_request_builder, prefill_dp_rank);
 
+        observe_prefill_send(&attempt, &prefill_request);
         let prefill_response = otel_http::send_client_request(
             prefill_request_builder.json(&prefill_request),
             headers,
@@ -2557,6 +2633,7 @@ impl VllmPDRouter {
         drop(prefill_permit);
         let (status, content_type, prefill_bytes) = finished_prefill?;
         if !status.is_success() {
+            observe_stage_status(status, Attribution::Prefill);
             RouterMetrics::record_pd_prefill_error(&prefill_base_url);
             RouterMetrics::record_pd_request(path);
             RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
@@ -3130,6 +3207,7 @@ impl VllmPDRouter {
             // Hold the P admission slot until the prefill body is consumed, then
             // release it even if D is still running.
             let prefill_permit = prefill_permit;
+            observe_prefill_send(&attempt, &prefill_request);
             let response = otel_http::send_client_request(
                 stage_builder(&prefill_url, prefill_dp_rank).json(&prefill_request),
                 headers,
@@ -3167,6 +3245,7 @@ impl VllmPDRouter {
                 serde_json::from_slice::<Value>(&bytes).ok()
             }
             Ok((status, content_type, bytes)) => {
+                observe_stage_status(status, Attribution::Prefill);
                 attempt.finish_decode();
                 self.stop_profiling(&decode_base_url).await;
                 RouterMetrics::record_pd_prefill_error(&prefill_base_url);
@@ -3479,6 +3558,129 @@ impl VllmPDRouter {
     /// This allows access to worker information for refresh operations
     pub fn worker_registry(&self) -> &crate::core::WorkerRegistry {
         &self.pd_router.worker_registry
+    }
+
+    /// Inspect the same P/D pools, model eligibility and hard topology as admission.
+    /// This takes no reservations and never transitions a worker's circuit breaker.
+    pub fn scaling_view(&self, model: &str) -> Result<crate::scaling::membership::PdView, String> {
+        use super::pd_types::Stage;
+        use crate::scaling::{
+            contract::{Lifecycle, Role},
+            membership::{PdView, ReservationEntry, RoutingMember, MAX_DP_SIZE},
+        };
+
+        let registry_revision = (!self.use_discovery).then(|| self.worker_registry().revision());
+        let workers: Vec<(String, Arc<dyn Worker>)> = if self.use_discovery {
+            let mut workers = Vec::new();
+            for service in [ServiceType::Prefill, ServiceType::Decode] {
+                for registration in self
+                    .service_registry
+                    .get_instance_snapshots(service.clone())
+                {
+                    if registration.2.unwrap_or(1) > MAX_DP_SIZE
+                        || self.intra_node_data_parallel_size > MAX_DP_SIZE
+                    {
+                        return Err(
+                            "discovered DP width exceeds the scaling inventory limit".into()
+                        );
+                    }
+                    let incarnation = format!("zmq/{}", registration.1);
+                    for worker in self.discovery_candidates(vec![registration], service.clone())? {
+                        workers.push((incarnation.clone(), worker));
+                    }
+                }
+            }
+            workers
+        } else {
+            self.worker_registry()
+                .get_all_with_ids()
+                .into_iter()
+                .map(|(id, worker)| (format!("registry/{}", id.as_str()), worker))
+                .collect()
+        };
+        let mut prefill = Vec::new();
+        let mut decode = Vec::new();
+        let mut members = Vec::new();
+        let mut excluded = std::collections::BTreeSet::new();
+        let ledger = self.pd_router.pd_load.snapshot();
+        let active: std::collections::HashSet<_> = ledger
+            .keys()
+            .map(|(stage, ep)| (*stage, ep.http_url.as_str(), ep.dp_rank.is_some()))
+            .collect();
+        for (incarnation, worker) in workers {
+            let (role, stage, pool) = match worker.worker_type() {
+                WorkerType::Prefill { .. } => (Role::Prefill, Stage::Prefill, &mut prefill),
+                WorkerType::Decode => (Role::Decode, Stage::Decode, &mut decode),
+                WorkerType::Regular => continue,
+            };
+            let endpoint = PdEndpoint::for_worker(worker.as_ref());
+            if !super::pd_router::model_eligible(worker.as_ref(), Some(model)) {
+                excluded.insert((role, endpoint));
+                continue;
+            }
+            let width = worker.dp_size().unwrap_or(1);
+            if width > MAX_DP_SIZE || endpoint.dp_rank.is_some_and(|rank| rank >= width) {
+                return Err("invalid DP slot in the scaling inventory".into());
+            }
+            // Match admission's aggregate/rank exclusion without triggering its stateful
+            // circuit probe or invoking policy selection on the observation path.
+            let lifecycle = if !worker.is_healthy()
+                || worker.circuit_breaker().peek_state() == crate::core::CircuitState::Open
+            {
+                Lifecycle::Unhealthy
+            } else if active.contains(&(
+                stage,
+                endpoint.http_url.as_str(),
+                endpoint.dp_rank.is_none(),
+            )) {
+                Lifecycle::Draining
+            } else {
+                Lifecycle::Routable
+            };
+            members.push(RoutingMember {
+                endpoint,
+                role,
+                width,
+                incarnation,
+                lifecycle,
+            });
+            pool.push(worker);
+        }
+        let allowed_pairs = self
+            .pd_router
+            .kv_state
+            .as_ref()
+            .and_then(|kv| kv.allowed_worker_pairs(&prefill, &decode))
+            .map(|pairs| {
+                let mut pairs: Vec<_> = pairs.into_iter().collect();
+                pairs.sort_unstable();
+                pairs
+            });
+        let mut reservations = Vec::new();
+        for ((stage, endpoint), load) in ledger {
+            let role = match stage {
+                Stage::Prefill => Role::Prefill,
+                Stage::Decode => Role::Decode,
+            };
+            // A removed worker can still be draining an active body. Keep its ledger row.
+            if !excluded.contains(&(role, endpoint.clone())) {
+                reservations.push(ReservationEntry {
+                    role,
+                    endpoint,
+                    load,
+                });
+            }
+        }
+        reservations.sort_unstable_by(|a, b| (a.role, &a.endpoint).cmp(&(b.role, &b.endpoint)));
+        if registry_revision.is_some_and(|before| before != self.worker_registry().revision()) {
+            return Err("P/D worker registry changed during scaling observation".into());
+        }
+        Ok(PdView {
+            members,
+            registry_revision,
+            allowed_pairs,
+            reservations,
+        })
     }
 
     /// Test hook: pin token ids so gRPC P/D tests do not load a model.
@@ -3986,7 +4188,7 @@ mod tests {
         logprobs: bool,
     ) -> Result<Response, String> {
         if streaming {
-            finalize_decode_stream(response, prefill, path)
+            finalize_decode_stream(response, prefill, path, false)
         } else {
             let status = response.status();
             let headers = response.headers().clone();
@@ -4028,6 +4230,118 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn scaling_view_preserves_reservations_and_reads_circuit_without_transition() {
+        use crate::core::{CircuitBreakerConfig, CircuitState};
+        use crate::scaling::contract::{Lifecycle, Role};
+        let router = test_vllm_pd_router().await;
+        let prefill = Arc::new(BasicWorker::new(
+            "http://prefill".into(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let decode = Arc::new(
+            BasicWorker::new("http://decode".into(), WorkerType::Decode)
+                .with_circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    timeout_duration: std::time::Duration::ZERO,
+                    ..Default::default()
+                }),
+        );
+        let other = Arc::new(
+            BasicWorker::new("http://other".into(), WorkerType::Decode)
+                .with_labels(HashMap::from([("model_id".into(), "other-model".into())])),
+        );
+        router.worker_registry().register(prefill.clone());
+        router.worker_registry().register(decode.clone());
+        router.worker_registry().register(other);
+        decode.circuit_breaker().record_failure();
+        let attempt = router
+            .pd_router
+            .pd_load
+            .admit_bound(prefill, decode.clone());
+        let admitted = router.scaling_view("model").unwrap();
+        assert_eq!(admitted.members.len(), 2);
+        assert!(admitted.allowed_pairs.is_none());
+        assert_eq!(
+            admitted
+                .members
+                .iter()
+                .find(|w| w.role == Role::Decode)
+                .unwrap()
+                .lifecycle,
+            Lifecycle::Unhealthy
+        );
+        assert_eq!(decode.circuit_breaker().peek_state(), CircuitState::Open);
+        assert_eq!(admitted.reservations.len(), 2);
+        assert_eq!(admitted.reservations[0].load.unknown_prefill_requests, 1);
+        assert_eq!(admitted.reservations[1].load.pending_decode_requests, 1);
+        assert_eq!(admitted.reservations[1].load.unknown_decode_requests, 1);
+        attempt.finish_prefill();
+        attempt.begin_decode();
+        router.worker_registry().remove_by_url(decode.url());
+        router
+            .worker_registry()
+            .register(Arc::new(DPAwareWorker::new(
+                decode.url().into(),
+                0,
+                2,
+                WorkerType::Decode,
+            )));
+        let draining = router.scaling_view("model").unwrap();
+        assert_eq!(
+            draining
+                .members
+                .iter()
+                .find(|w| w.role == Role::Decode)
+                .unwrap()
+                .lifecycle,
+            Lifecycle::Draining
+        );
+        assert_eq!(draining.reservations.len(), 1);
+        assert_eq!(draining.reservations[0].load.active_decode_requests, 1);
+        assert_eq!(draining.reservations[0].load.pending_decode_requests, 0);
+        drop(attempt);
+        let idle = router.scaling_view("model").unwrap();
+        assert!(idle.reservations.is_empty());
+        assert_eq!(
+            idle.members
+                .iter()
+                .find(|w| w.role == Role::Decode)
+                .unwrap()
+                .lifecycle,
+            Lifecycle::Routable
+        );
+    }
+
+    #[tokio::test]
+    async fn scaling_observes_zmq_pinned_ranks_with_an_empty_static_registry() {
+        let mut router = test_vllm_pd_router().await;
+        router.use_discovery = true;
+        router.service_registry.register_test_instance(
+            "p:8000@2".into(),
+            "tcp://p:5000".into(),
+            ServiceType::Prefill,
+            1,
+            Some(4),
+        );
+        assert!(router.worker_registry().get_all().is_empty());
+        let view = router.scaling_view("model").unwrap();
+        assert_eq!(view.members.len(), 1);
+        assert_eq!(view.members[0].endpoint.http_url, "http://p:8000");
+        assert_eq!(view.members[0].endpoint.dp_rank, Some(2));
+        assert_eq!(view.members[0].width, 4);
+        router.service_registry.register_test_instance(
+            "broken:8000".into(),
+            "tcp://broken:5000".into(),
+            ServiceType::Decode,
+            1,
+            Some(usize::MAX),
+        );
+        assert!(router.scaling_view("model").is_err());
+    }
 
     #[tokio::test]
     async fn program_prefill_least_load_uses_shared_occupancy() {
@@ -4897,9 +5211,16 @@ mod tests {
     #[tokio::test]
     async fn discovery_usage_reconciliation_covers_sequential_and_nixl_push() {
         use crate::config::{PolicyConfig, RouterConfig};
+        use crate::scaling::{
+            contract::{FakeClock, SloSpec},
+            ingress::Ingress,
+        };
         use axum::{extract::State, http::Uri, routing::post, Json};
 
-        async fn prefill(State(push): State<bool>, uri: Uri) -> Json<Value> {
+        async fn prefill(State(push): State<bool>, uri: Uri, Json(body): Json<Value>) -> Response {
+            if body["model"] == "p-overloaded" {
+                return (StatusCode::TOO_MANY_REQUESTS, "P overloaded").into_response();
+            }
             let usage = if uri.path().ends_with("/responses") {
                 json!({"input_tokens": 70, "output_tokens": 1, "input_tokens_details": {"cached_tokens": 4}})
             } else {
@@ -4912,7 +5233,7 @@ mod tests {
                 value["kv_transfer_params"]["remote_port"] = json!(9100);
                 value["kv_transfer_params"]["transfer_mode"] = json!("push");
             }
-            Json(value)
+            Json(value).into_response()
         }
         async fn decode(uri: Uri, Json(body): Json<Value>) -> Response {
             if body["model"] == "error" {
@@ -4983,6 +5304,7 @@ mod tests {
                 .await
                 .unwrap();
             router.use_discovery = true;
+            let ingress = Ingress::new(Arc::new(FakeClock::default()), SloSpec::default());
             for _ in 0..2 {
                 for path in ["/v1/chat/completions", "/v1/completions", "/v1/responses"] {
                     for streaming in [false, true] {
@@ -4996,8 +5318,8 @@ mod tests {
                             "D".into(),
                             ServiceType::Decode,
                         );
-                        let response = router.route_transparent(None, path, &Method::POST,
-                            json!({"model": "test", "stream": streaming, "input": "hello", "prompt": "hello", "messages": [{"role": "user", "content": "hello"}]})).await;
+                        let response = ingress.observe(router.route_transparent(None, path, &Method::POST,
+                            json!({"model": "test", "stream": streaming, "input": "hello", "prompt": "hello", "messages": [{"role": "user", "content": "hello"}]}))).await;
                         assert_eq!(response.status(), StatusCode::OK);
                         let bytes = axum::body::to_bytes(response.into_body(), 4096)
                             .await
@@ -5024,14 +5346,19 @@ mod tests {
                         };
                         assert_eq!(usage["total_tokens"], 78);
                         assert_eq!(usage[details]["cached_tokens"], 4);
+                        let offered = ingress.rotate().prefill_offers;
+                        assert_eq!(
+                            (offered.byte_proxy_requests, offered.prompt_utf8_bytes),
+                            (1, 5)
+                        );
 
-                        let response = router
-                            .route_transparent(
+                        let response = ingress
+                            .observe(router.route_transparent(
                                 None,
                                 path,
                                 &Method::POST,
                                 json!({"model": "error", "stream": streaming, "logprobs": true}),
-                            )
+                            ))
                             .await;
                         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
                         assert_eq!(response.headers()["retry-after"], "7");
@@ -5042,9 +5369,46 @@ mod tests {
                                 .as_ref(),
                             b"overloaded"
                         );
+                        let rejected = ingress.rotate();
+                        assert_eq!(
+                            rejected
+                                .outcomes
+                                .count(Outcome::CapacityRejected(Attribution::Decode)),
+                            1
+                        );
+                        assert_eq!(rejected.prefill_offers.unknown_requests, 1);
                     }
                 }
             }
+            let denied = ingress
+                .observe(router.route_transparent(
+                    None,
+                    "/v1/completions",
+                    &Method::POST,
+                    json!({"model":"p-overloaded", "prompt":[1,2,3]}),
+                ))
+                .await;
+            assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                axum::body::to_bytes(denied.into_body(), 4096)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                b"P overloaded"
+            );
+            let w = ingress.rotate();
+            assert_eq!(
+                w.outcomes
+                    .count(Outcome::CapacityRejected(Attribution::Prefill)),
+                1
+            );
+            assert_eq!(
+                (
+                    w.prefill_offers.exact_requests,
+                    w.prefill_offers.exact_prompt_tokens
+                ),
+                (1, 3)
+            );
             assert_eq!(
                 router
                     .get_nixl_push_identity(&format!("http://{address}/p"), None)
@@ -5260,6 +5624,149 @@ mod tests {
             .await
             .unwrap();
         (response, server)
+    }
+
+    #[tokio::test]
+    async fn scaling_sse_and_opaque_decode_leave_headers_and_bytes_intact() {
+        use crate::scaling::{
+            contract::{FakeClock, SloSpec, SloVerdict},
+            ingress::Ingress,
+        };
+        let raw = b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\r\n\r\ndata: [DONE]\r\n\r\n";
+        let truncated = b"data: {\"choices\":[{\"text\":\"a\"}]}\n\n";
+        let failed = b"data: {\"error\":{\"message\":\"failed\"}}\n\ndata: [DONE]\n\n";
+        let ingress = Ingress::new(Arc::new(FakeClock::default()), SloSpec::default());
+        for (body, mime, coding, samples, outcome) in [
+            (
+                raw.as_slice(),
+                "text/event-stream",
+                "identity",
+                1,
+                Outcome::Ok(SloVerdict::Met),
+            ),
+            (
+                truncated.as_slice(),
+                "text/event-stream",
+                "identity",
+                1,
+                Outcome::Indeterminate,
+            ),
+            (
+                failed.as_slice(),
+                "text/event-stream",
+                "identity",
+                0,
+                Outcome::OtherFailure,
+            ),
+            (
+                GZIP_SSE,
+                "text/event-stream",
+                "gzip",
+                0,
+                Outcome::Indeterminate,
+            ),
+            (
+                raw.as_slice(),
+                "application/octet-stream",
+                "identity",
+                0,
+                Outcome::Indeterminate,
+            ),
+        ] {
+            let (source, server) =
+                mock_encoded_decode_response(StatusCode::OK, body, mime, coding).await;
+            let response = ingress
+                .observe(async {
+                    finalize_decode_stream(source, None, "/v1/chat/completions", false).unwrap()
+                })
+                .await;
+            assert_eq!(response.headers()["content-encoding"], coding);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+                body
+            );
+            let w = ingress.rotate();
+            assert_eq!(w.first_output.sample_count(), samples);
+            assert_eq!(w.outcomes.count(outcome), 1);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn scaling_observes_fragmented_frames_before_rewriting_at_every_byte_split() {
+        use crate::scaling::{
+            contract::{FakeClock, SloSpec, SloVerdict},
+            ingress::Ingress,
+        };
+        let ingress = Ingress::new(Arc::new(FakeClock::default()), SloSpec::default());
+        let raw = b": comment\r\ndata: {\"choices\":\r\ndata: [{\"text\":\"a\"}]}\r\n\r\ndata: {\"choices\":[{\"token_ids\":[1]}]}\n\ndata: [DONE]\n\n";
+        for split in 0..=raw.len() {
+            let response = ingress
+                .observe(async {
+                    let handle = ingress::current().unwrap();
+                    handle.stream_started();
+                    let chunks = [
+                        Bytes::from_static(&raw[..split]),
+                        Bytes::from_static(&raw[split..]),
+                    ];
+                    let source = futures_util::stream::iter(chunks.map(Ok::<_, std::io::Error>));
+                    let tap = decode_frame_tap(handle, false).attach(source);
+                    Response::new(Body::from_stream(pd_cached_tokens::rewrite_sse_stream(
+                        tap, None, None,
+                    )))
+                })
+                .await;
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+                raw.as_slice()
+            );
+            let w = ingress.rotate();
+            assert_eq!(
+                (w.first_output.sample_count(), w.output_gap.sample_count()),
+                (1, 1),
+                "split {split}"
+            );
+            assert_eq!(w.outcomes.count(Outcome::Ok(SloVerdict::Met)), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn scaling_program_wait_distinguishes_scheduler_timeout_from_missing_targets() {
+        use crate::scaling::{
+            contract::{FakeClock, SloSpec},
+            ingress::Ingress,
+        };
+        let ingress = Ingress::new(Arc::new(FakeClock::default()), SloSpec::default());
+        for (error, outcome) in [
+            (ScheduleError::QueueTimeout, Outcome::Timeout),
+            (ScheduleError::NoTargets, Outcome::OtherFailure),
+        ] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let future = ingress.observe(async {
+                let error = observe_program_wait(async {
+                    rx.await.unwrap();
+                    Err::<(), _>(error)
+                })
+                .await
+                .unwrap_err();
+                pd_program_adapter::error_response(error)
+            });
+            tokio::pin!(future);
+            assert!(futures_util::poll!(&mut future).is_pending());
+            assert_eq!(ingress.rotate().queued_now, 1);
+            tx.send(()).unwrap();
+            let response = future.await;
+            axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let w = ingress.rotate();
+            assert_eq!(w.queued_now, 0);
+            assert_eq!(w.outcomes.count(outcome), 1);
+        }
     }
 
     #[tokio::test]

@@ -1,5 +1,9 @@
 //! Explicitly gated, exact-token NIXL multi-turn orchestration.
 //! Metadata is engine-owned and single-use. Neither leases nor cost estimates grant capacity.
+use super::vllm_pd_router::{
+    decode_frame_tap, is_event_stream, observe_program_wait, observe_stage_status,
+    response_is_encoded,
+};
 use super::{dp_utils, pd_program_adapter::PdProgramRuntime, program_adapter::ProgramCompletion};
 use crate::config::types::PdProgramSchedulingConfig;
 use crate::core::Worker;
@@ -7,6 +11,7 @@ use crate::metrics::RouterMetrics;
 use crate::program_scheduling::pd_cost::{bounded_pd_duration, solve_pd_ttl, PdPath};
 use crate::program_scheduling::{ProgramDispatch, ProgramRef, ProgramScheduler, ProgramTarget};
 use crate::routers::header_utils;
+use crate::scaling::{contract::Attribution, ingress};
 use axum::{
     body::Body,
     http::{HeaderMap, StatusCode},
@@ -533,8 +538,8 @@ async fn prefill(
     request: &Value,
     headers: Option<&HeaderMap>,
     params: Option<&Value>,
-    max_metadata: usize,
-    max_response: usize,
+    prompt_tokens: usize,
+    config: &PdProgramSchedulingConfig,
 ) -> Result<Value, PrefillError> {
     let mut r = request.clone();
     r["max_tokens"] = json!(1);
@@ -550,6 +555,9 @@ async fn prefill(
     r["kv_transfer_params"] = params
         .cloned()
         .unwrap_or_else(|| json!({"do_remote_prefill":false,"do_remote_decode":true}));
+    if let Some(handle) = ingress::current() {
+        handle.offer_exact(prompt_tokens);
+    }
     let response = builder(client, p, "/v1/completions", headers)
         .json(&r)
         .send()
@@ -558,7 +566,7 @@ async fn prefill(
     if !response.status().is_success() {
         return Err(PrefillError::Upstream(response));
     }
-    let bytes = read_bounded(response, max_response, Some("prefill"))
+    let bytes = read_bounded(response, config.max_response_bytes, Some("prefill"))
         .await
         .map_err(PrefillError::Failed)?;
     let value: Value = serde_json::from_slice(&bytes)
@@ -566,7 +574,7 @@ async fn prefill(
     if value.get("error").is_some()
         || !value
             .get("kv_transfer_params")
-            .is_some_and(|p| bounded_metadata(p, max_metadata))
+            .is_some_and(|p| bounded_metadata(p, config.max_metadata_bytes))
     {
         return Err(PrefillError::Failed(
             "Missing verified P transfer metadata".into(),
@@ -829,8 +837,7 @@ pub(super) async fn execute(
             attempt.finish_prefill();
             json!({"do_remote_decode":false,"do_remote_prefill":false,"pd_local_max_miss_tokens":warm_remote.config.local_execution_budget_tokens,"pd_local_max_running_requests":local_running_limit,"pd_local_max_local_prefills":warm_remote.config.max_local_requests_per_target})
         } else {
-            let permit = runtime
-                .reserve_prefill(&p.id)
+            let permit = observe_program_wait(runtime.reserve_prefill(&p.id))
                 .await
                 .map_err(|_| "P capacity timeout")?;
             if runtime.worker_registry.revision() != topology_revision
@@ -865,8 +872,8 @@ pub(super) async fn execute(
                 request,
                 headers,
                 warm.map(|c| &c.params),
-                warm_remote.config.max_metadata_bytes,
-                warm_remote.config.max_response_bytes,
+                prompt.len(),
+                &warm_remote.config,
             )
             .await;
             // Only a warm read failure is retried cold. Ordinary upstream
@@ -892,8 +899,8 @@ pub(super) async fn execute(
                     request,
                     headers,
                     None,
-                    warm_remote.config.max_metadata_bytes,
-                    warm_remote.config.max_response_bytes,
+                    prompt.len(),
+                    &warm_remote.config,
                 )
                 .await;
             }
@@ -902,6 +909,7 @@ pub(super) async fn execute(
             let value = match value {
                 Ok(value) => value,
                 Err(PrefillError::Upstream(response)) => {
+                    observe_stage_status(response.status(), Attribution::Prefill);
                     RouterMetrics::record_pd_prefill_error(&p.base_url);
                     return Ok(TurnResult::Forward(forward_backend_response(response)));
                 }
@@ -1020,7 +1028,7 @@ pub(super) async fn execute(
             warm_remote.count("local_guard_cold_retry");
             // One remote retry while the same D reservation still covers the exact work.
             // Local rejected before output; use a fresh backend attempt and P permit.
-            let permit = match runtime.reserve_prefill(&p.id).await {
+            let permit = match observe_program_wait(runtime.reserve_prefill(&p.id)).await {
                 Ok(p) => p,
                 Err(_) => return Some(Err(error)),
             };
@@ -1041,8 +1049,8 @@ pub(super) async fn execute(
                 request,
                 headers,
                 None,
-                warm_remote.config.max_metadata_bytes,
-                warm_remote.config.max_response_bytes,
+                prompt.len(),
+                &warm_remote.config,
             )
             .await;
             drop(permit);
@@ -1050,6 +1058,7 @@ pub(super) async fn execute(
                 let value = match value {
                     Ok(value) => value,
                     Err(PrefillError::Upstream(response)) => {
+                        observe_stage_status(response.status(), Attribution::Prefill);
                         RouterMetrics::record_pd_prefill_error(&p.base_url);
                         return Ok(TurnResult::Forward(forward_backend_response(response)));
                     }
@@ -1152,6 +1161,7 @@ async fn gate_response(
 ) -> Result<GateOutcome, String> {
     let status = response.status();
     if !status.is_success() {
+        observe_stage_status(status, Attribution::Decode);
         // Keep the upstream status, body and headers (validation errors,
         // overload with Retry-After) instead of collapsing them into a 503.
         return Ok(GateOutcome::Forward(forward_backend_response(response)));
@@ -1161,12 +1171,24 @@ async fn gate_response(
     let mut prefix = Vec::new();
     let mut offset = 0;
     if streaming {
+        let handle = ingress::current();
+        let mut tap = handle
+            .as_ref()
+            .filter(|_| is_event_stream(&headers) && !response_is_encoded(&headers))
+            .map(|handle| decode_frame_tap(handle.clone(), false));
+        // A rejected local prefix may be retried remotely. Stage events at
+        // upstream receipt until the gate accepts, then observe only the tail.
+        let mut staged = Vec::new();
         let mut saw_output = false;
         'read: while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|_| "Pre-output D stream failed")?;
             if prefix.len().saturating_add(chunk.len()) > max_metadata {
                 RouterMetrics::record_pd_body_over_limit("decode");
                 return Err("PD pre-output envelope too large".into());
+            }
+            if let Some(tap) = &mut tap {
+                let at = tap.handle.now_ms();
+                tap.observe(&chunk, |event| staged.push((event, at)));
             }
             prefix.extend_from_slice(&chunk);
             while let Some(n) = prefix[offset..].iter().position(|b| *b == b'\n') {
@@ -1201,6 +1223,15 @@ async fn gate_response(
         }
         if !saw_output {
             return Err("PD stream ended before generated output".into());
+        }
+        if let Some(tap) = tap {
+            tap.handle.stream_started();
+            for (event, at) in staged {
+                event.record(&tap.handle, at);
+            }
+            stream = Box::pin(tap.attach(stream));
+        } else if let Some(handle) = handle {
+            handle.indeterminate();
         }
     } else {
         while let Some(chunk) = stream.next().await {

@@ -37,6 +37,8 @@ use super::pb::AbortRequest;
 use super::stream_output::{output_frame_tracking, OutputFrameConsumer, OutputFrameProducer};
 use super::vllm_frontend::{decode_stream, emit_detok, DynTokenizer, IncrementalDecoderTrait};
 use crate::protocols::spec::Usage;
+use crate::scaling::contract::{Attribution, Outcome};
+use crate::scaling::ingress;
 
 const DP_RANK_METADATA: &str = "x-data-parallel-rank";
 const ENGINE_ABORT_RETRY_DELAY: Duration = Duration::from_millis(500);
@@ -206,6 +208,14 @@ fn grpc_status_code(status: &tonic::Status) -> StatusCode {
     }
 }
 
+fn grpc_outcome(status: &tonic::Status, stage: Attribution) -> Outcome {
+    match status.code() {
+        tonic::Code::ResourceExhausted => Outcome::CapacityRejected(stage),
+        tonic::Code::DeadlineExceeded => Outcome::Timeout,
+        _ => Outcome::OtherFailure,
+    }
+}
+
 #[derive(Clone)]
 pub struct GrpcEngineBackend {
     clients: Arc<DashMap<String, Channel>>,
@@ -297,6 +307,9 @@ impl GrpcEngineBackend {
                 .metadata_mut()
                 .insert(DP_RANK_METADATA, rank.to_string().parse().unwrap());
         }
+        if let Some(handle) = ingress::current() {
+            handle.offer_exact(prepared.tokenized.token_ids.len());
+        }
         let response = match tokio::time::timeout(self.request_timeout, client.generate(tonic_req))
             .await
         {
@@ -306,6 +319,9 @@ impl GrpcEngineBackend {
             }
             Ok(Err(status)) => {
                 abort.disarm();
+                if let Some(handle) = ingress::current() {
+                    handle.outcome(grpc_outcome(&status, Attribution::Prefill));
+                }
                 warn!(code = ?status.code(), msg = %status.message(), "prefill Generate failed");
                 return Err((
                     grpc_status_code(&status),
@@ -418,6 +434,9 @@ impl GrpcEngineBackend {
                 }
                 Ok(Err(status)) => {
                     abort.disarm();
+                    if let Some(handle) = ingress::current() {
+                        handle.outcome(grpc_outcome(&status, Attribution::Decode));
+                    }
                     warn!(code = ?status.code(), msg = %status.message(), "GenerateStream failed");
                     return (
                         grpc_status_code(&status),
@@ -573,6 +592,12 @@ async fn stream_openai(
     let (tx, rx) = mpsc::unbounded_channel::<Result<String, std::io::Error>>();
     let (mut producer_output_frame, output_frame) = output_frame_tracking();
     let (failed_tx, failed_rx) = watch::channel(false);
+    // Tokio task locals are not inherited by a spawned producer. Timestamp
+    // engine messages here, before the unbounded downstream channel.
+    let scaling = ingress::current();
+    if let Some(handle) = &scaling {
+        handle.stream_started();
+    }
     let producer = tokio::spawn(async move {
         let finished = async {
             let mut detok = tok
@@ -588,6 +613,9 @@ async fn stream_openai(
                     Ok(Some(item)) => item,
                     Ok(None) => break,
                     Err(_) => {
+                        if let Some(handle) = &scaling {
+                            handle.stream_error(Outcome::Timeout);
+                        }
                         if let Some(observer) = &observer {
                             observer.record_error();
                         }
@@ -603,6 +631,7 @@ async fn stream_openai(
                 };
                 match item {
                     Ok(msg) => {
+                        let received_at = scaling.as_ref().map(|handle| handle.now_ms());
                         if stages.get("first_grpc_msg_ms").is_none() {
                             stages["first_grpc_msg_ms"] =
                                 serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
@@ -619,6 +648,9 @@ async fn stream_openai(
                             match output_text_and_finish(&msg, &mut detok, prefer_worker_text) {
                                 Ok(output) => output,
                                 Err(error) => {
+                                    if let Some(handle) = &scaling {
+                                        handle.stream_error(Outcome::OtherFailure);
+                                    }
                                     if let Some(observer) = &observer {
                                         observer.record_error();
                                     }
@@ -635,6 +667,11 @@ async fn stream_openai(
                                 }
                             };
                         let generated_output = has_generated_output(&msg, &text);
+                        if generated_output {
+                            if let Some((handle, at)) = scaling.as_ref().zip(received_at) {
+                                handle.generated_output_at(at);
+                            }
+                        }
                         if !first_token_logged && !text.is_empty() {
                             stages["first_token_ms"] =
                                 serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
@@ -688,6 +725,13 @@ async fn stream_openai(
                             first = false;
                         }
                         if finish.is_some() {
+                            if let Some(handle) = &scaling {
+                                if finish.as_deref() == Some("abort") {
+                                    handle.stream_error(Outcome::OtherFailure);
+                                } else {
+                                    handle.stream_completed();
+                                }
+                            }
                             if let Some(observer) = &observer {
                                 observer.record_usage(EngineUsage {
                                     prompt_tokens: engine_prompt_tokens
@@ -717,6 +761,9 @@ async fn stream_openai(
                         }
                     }
                     Err(status) => {
+                        if let Some(handle) = &scaling {
+                            handle.stream_error(grpc_outcome(&status, Attribution::Decode));
+                        }
                         if let Some(observer) = &observer {
                             observer.record_error();
                         }
@@ -735,6 +782,11 @@ async fn stream_openai(
             }
             if let Some(observer) = &observer {
                 observer.record_error();
+            }
+            if !tx.is_closed() {
+                if let Some(handle) = &scaling {
+                    handle.stream_error(Outcome::OtherFailure);
+                }
             }
             let _ = send_stream_chunk(
                 &tx,
@@ -802,6 +854,7 @@ async fn collect_openai(
     let mut engine_prompt_tokens: Option<u32> = None;
     let mut completion_tokens = 0u32;
     let mut first_output_seen = false;
+    let scaling = ingress::current();
     loop {
         let item = match tokio::time::timeout(request_timeout, stream.next()).await {
             Ok(Some(item)) => item,
@@ -819,6 +872,7 @@ async fn collect_openai(
         };
         match item {
             Ok(msg) => {
+                let received_at = scaling.as_ref().map(|handle| handle.now_ms());
                 if stages.get("first_grpc_msg_ms").is_none() {
                     stages["first_grpc_msg_ms"] =
                         serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
@@ -843,6 +897,11 @@ async fn collect_openai(
                     &mut first_output_seen,
                     on_first_output.as_ref(),
                 );
+                if let Some((handle, at)) = scaling.as_ref().zip(received_at) {
+                    if has_generated_output(&msg, &delta) {
+                        handle.generated_output_at(at);
+                    }
+                }
                 if stages.get("first_token_ms").is_none() && !delta.is_empty() {
                     stages["first_token_ms"] =
                         serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
@@ -861,6 +920,9 @@ async fn collect_openai(
                 }
             }
             Err(status) => {
+                if let Some(handle) = &scaling {
+                    handle.outcome(grpc_outcome(&status, Attribution::Decode));
+                }
                 if let Some(observer) = &observer {
                     observer.record_error();
                 }
@@ -892,6 +954,13 @@ async fn collect_openai(
     // Program settlement must see aborts even when this adapter preserves the
     // regular (non-PD) HTTP response status for compatibility.
     let succeeded = record_finish_outcome(observer.as_deref(), finish.as_deref());
+    if let Some(handle) = &scaling {
+        if succeeded {
+            handle.stream_completed();
+        } else {
+            handle.stream_error(Outcome::OtherFailure);
+        }
+    }
     if fail_on_abort && !succeeded {
         warn!(%request_id, "gRPC decode finished aborted");
         return (StatusCode::BAD_GATEWAY, "gRPC decode finished aborted").into_response();

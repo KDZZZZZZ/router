@@ -46,7 +46,7 @@ pub fn error_chain(err: &dyn std::error::Error) -> String {
     chain.join(" caused by: ")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
 pub struct PdEndpoint {
     pub http_url: String,
     pub dp_rank: Option<usize>,
@@ -67,7 +67,7 @@ pub(super) enum Stage {
     Decode,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct PdLoadSample {
     pub prefill_requests: usize,
     pub active_prefill_tokens: u64,
@@ -300,8 +300,7 @@ impl PdLoadManager {
             .collect()
     }
 
-    #[cfg(test)]
-    #[cfg_attr(coverage_nightly, coverage(off))]
+    /// One copy per busy endpoint and stage. Callers aggregate and serialize after unlocking.
     pub(super) fn snapshot(&self) -> Loads {
         self.loads.lock().clone()
     }
@@ -689,6 +688,12 @@ impl Drop for DecodeBodyGuard {
 }
 
 impl PdAttempt {
+    pub(super) fn observed_prompt_tokens(&self) -> Option<usize> {
+        self.0
+            .decode_prompt_tokens
+            .and_then(|n| usize::try_from(n).ok())
+    }
+
     pub(super) fn attach_workers(
         &self,
         prefill_worker: Arc<dyn Worker>,
