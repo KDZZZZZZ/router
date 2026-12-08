@@ -634,6 +634,8 @@ pub struct Snapshot {
     pub ingress: IngressWindow,
     pub routes: RouteWindows,
     pub unattributed_capacity_pressure: bool,
+    /// All physical workers in the scope have a single verified role and owner.
+    pub exclusive: bool,
     /// Receipt from the Router ingress window cut. Empty observed windows
     /// can prove idle; a missing heartbeat cannot.
     pub ingress_observed_at_ms: Option<u64>,
@@ -657,6 +659,7 @@ impl Snapshot {
             ingress: IngressWindow::empty(policy.slo),
             routes: BTreeMap::new(),
             unattributed_capacity_pressure: false,
+            exclusive: false,
             ingress_observed_at_ms: None,
             units: vec![],
             reservations: vec![],
@@ -681,6 +684,7 @@ pub enum BlockReason {
     Cooldown,
     UnitBounds,
     PairReachabilityUnknown,
+    AmbiguousOwnership,
     Expired,
 }
 
@@ -732,6 +736,7 @@ impl ScalingStrategy for ObserveOnly {
 pub struct RoleDecision {
     #[serde(flatten)]
     pub recommendation: RoleRecommendation,
+    pub base_routable: Option<u32>,
     pub valid_until_ms: Option<u64>,
 }
 
@@ -742,6 +747,7 @@ impl RoleDecision {
     pub(crate) fn hold(reason: Reason) -> Self {
         Self {
             recommendation: RoleRecommendation::hold(reason),
+            base_routable: None,
             valid_until_ms: None,
         }
     }

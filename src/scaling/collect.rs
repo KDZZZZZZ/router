@@ -41,7 +41,7 @@ pub struct WorkerCollector {
     previous: BTreeMap<EngineTarget, Baseline>,
 }
 
-fn metrics_base(worker: &str, mappings: &BTreeMap<String, String>) -> Option<String> {
+pub(super) fn metrics_base(worker: &str, mappings: &BTreeMap<String, String>) -> Option<String> {
     let address = mappings
         .get(worker)
         .or_else(|| mappings.get(&format!("{worker}/")))
@@ -157,6 +157,20 @@ impl WorkerCollector {
                 return Err(MetricsStatus::AmbiguousTarget);
             }
             let (scrape, ms) = scrapes[ep].as_ref().map_err(|status| *status)?;
+            // The same physical exporter reporting multiple model pools cannot
+            // establish an exclusive deployment owner for any of them.
+            if scrape
+                .samples
+                .values()
+                .flat_map(|models| models.keys())
+                .any(|m| m != &target.model)
+                && scrape
+                    .samples
+                    .values()
+                    .any(|models| models.contains_key(&target.model))
+            {
+                return Err(MetricsStatus::AmbiguousTarget);
+            }
             let sample = scrape
                 .samples
                 .get(&target.rank)

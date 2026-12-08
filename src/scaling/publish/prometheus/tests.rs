@@ -39,6 +39,7 @@ fn decision(target: u32) -> Evaluation {
                     reason: Reason::Demand,
                 },
                 valid_until_ms: Some(1500),
+                base_routable: Some(2),
             },
         },
         observed: ByRole {

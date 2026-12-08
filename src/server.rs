@@ -17,13 +17,10 @@ use crate::{
         router_manager::{RouterId, RouterManager},
         RouterFactory, RouterTrait,
     },
-    scaling::{
-        self,
-        contract::{ScalingConfig, SystemClock},
-        ScalingRuntime,
-    },
+    scaling::{self, contract::ScalingConfig, ScalingRuntime},
     service_discovery::{
-        start_service_discovery_with_handle, DiscoveryHandle, ServiceDiscoveryConfig,
+        start_service_discovery, start_service_discovery_with_ledger, ServiceDiscoveryConfig,
+        TrackedPodLedger,
     },
 };
 use axum::{
@@ -59,7 +56,6 @@ pub struct AppContext {
     pub rate_limiter: Arc<TokenBucket>,
     pub worker_registry: Arc<WorkerRegistry>,
     pub policy_registry: Arc<PolicyRegistry>,
-    pub discovery: Option<DiscoveryHandle>,
     pub router_manager: Option<Arc<RouterManager>>,
     pub response_storage: SharedResponseStorage,
     pub api_key_cache: Arc<RwLock<HashMap<String, bool>>>,
@@ -108,7 +104,6 @@ impl AppContext {
             rate_limiter,
             worker_registry,
             policy_registry,
-            discovery: None,
             router_manager,
             response_storage,
             api_key_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -126,32 +121,13 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub(crate) fn pd_router(&self) -> Result<Arc<dyn RouterTrait>, String> {
-        match &self.router_manager {
-            Some(manager) => manager
-                .pd_router()
-                .ok_or_else(|| "no managed P/D router".into()),
-            None => Ok(self.router.clone()),
-        }
-    }
-
     /// Programmatic equivalent of the startup config file, also used by
     /// embedders and tests with independent application lifetimes.
     pub fn start_scaling(
         &self,
         config: ScalingConfig,
     ) -> Result<Option<Arc<ScalingRuntime>>, String> {
-        if !config.enabled {
-            return Ok(None);
-        }
-        ScalingRuntime::start(
-            config,
-            self.pd_router()?,
-            self.context.client.clone(),
-            self.context.router_config.api_key.clone(),
-            self.context.discovery.clone(),
-            Arc::new(SystemClock::default()),
-        )
+        ScalingRuntime::start(config, self, None)
     }
 }
 
@@ -163,11 +139,6 @@ async fn sink_handler() -> Response {
 /// Transparent proxy handler for unmatched routes
 /// Routes requests through the router's route_transparent method
 async fn transparent_proxy_handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    // The router owns this admin namespace even when scaling is disabled.
-    let path = req.uri().path();
-    if path == "/scaling/v1/scopes" || path.starts_with("/scaling/v1/scopes/") {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     let headers = req.headers().clone();
 
     // Check authorization
@@ -513,7 +484,7 @@ struct UrlQuery {
 }
 
 #[allow(clippy::result_large_err)]
-async fn authorize_request(
+pub(crate) async fn authorize_request(
     state: &Arc<AppState>,
     headers: &http::HeaderMap,
 ) -> Result<(), Response> {
@@ -1011,36 +982,9 @@ pub fn build_app_with_options(
     if let Some(scaling) = scaling {
         protected_routes = protected_routes.route_layer(axum::middleware::from_fn_with_state(
             scaling.clone(),
-            scaling::observe_ingress,
+            scaling::observe::middleware,
         ));
-        #[derive(Deserialize)]
-        struct ScopeQuery {
-            view: Option<String>,
-        }
-        admin_routes = admin_routes.route(
-            "/scaling/v1/scopes/{id}",
-            get(
-                move |State(state): State<Arc<AppState>>,
-                      id: Result<Path<String>, axum::extract::rejection::PathRejection>,
-                      query: Result<
-                    Query<ScopeQuery>,
-                    axum::extract::rejection::QueryRejection,
-                >,
-                      headers: http::HeaderMap| async move {
-                    let response = match authorize_request(&state, &headers).await {
-                        Err(denied) => denied,
-                        Ok(()) => match (id, query) {
-                            (Ok(Path(id)), Ok(Query(query))) => {
-                                scaling::publish::get(&scaling, &id, query.view.as_deref())
-                            }
-                            (Err(error), _) => error.into_response(),
-                            (_, Err(error)) => error.into_response(),
-                        },
-                    };
-                    scaling::publish::no_store(response)
-                },
-            ),
-        );
+        admin_routes = admin_routes.nest("/scaling/v1/scopes", scaling::publish::routes(scaling));
     }
 
     // Worker management routes
@@ -1167,7 +1111,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
 
     // Create the application context with all dependencies
     println!("DEBUG: Creating AppContext");
-    let mut app_context = AppContext::new(
+    let app_context = AppContext::new(
         config.router_config.clone(),
         client.clone(),
         config.router_config.max_concurrent_requests,
@@ -1176,11 +1120,6 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     )?;
     println!("DEBUG: AppContext created");
 
-    app_context.discovery = config
-        .service_discovery_config
-        .as_ref()
-        .filter(|d| d.enabled && d.pd_mode)
-        .map(|_| DiscoveryHandle::default());
     let app_context = Arc::new(app_context);
 
     // Create the appropriate router based on enable_igw flag
@@ -1286,25 +1225,30 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         concurrency_queue_tx: limiter.queue_tx.clone(),
         router_manager,
     });
-    let scaling = match scaling_config {
-        Some(config) => app_state.start_scaling(config)?,
-        None => None,
-    };
+    let ledger = config
+        .service_discovery_config
+        .as_ref()
+        .filter(|sd| sd.enabled && sd.pd_mode && scaling_config.as_ref().is_some_and(|s| s.enabled))
+        .map(|sd| (sd.clone(), TrackedPodLedger::default()));
+    let scaling = scaling_config
+        .map(|s| ScalingRuntime::start(s, &app_state, ledger.clone()))
+        .transpose()?
+        .flatten();
 
-    if let Some(service_discovery_config) = config.service_discovery_config {
-        if service_discovery_config.enabled {
-            let router = if service_discovery_config.pd_mode {
-                app_state.pd_router()?
-            } else {
-                app_state.router.clone()
+    if let Some(sd_config) = config.service_discovery_config {
+        if sd_config.enabled {
+            let started = match ledger {
+                Some((_, ledger)) => {
+                    start_service_discovery_with_ledger(
+                        sd_config,
+                        Arc::clone(&app_state.router),
+                        Some(ledger),
+                    )
+                    .await
+                }
+                None => start_service_discovery(sd_config, Arc::clone(&app_state.router)).await,
             };
-            match start_service_discovery_with_handle(
-                service_discovery_config,
-                router,
-                app_context.discovery.clone(),
-            )
-            .await
-            {
+            match started {
                 Ok(handle) => {
                     info!("Service discovery started");
                     // Spawn a task to handle the service discovery thread

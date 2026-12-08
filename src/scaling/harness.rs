@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use super::contract::*;
 pub(crate) mod evidence;
-use evidence::{can_drain, fresh, idle, Pool};
+use evidence::{can_drain, idle, ingress_fresh, Pool};
 
 #[derive(Clone, Copy)]
 struct Run {
@@ -86,6 +86,7 @@ impl History {
                 target_units: Some(target),
                 ..proposal
             },
+            base_routable: Some(base),
             valid_until_ms: Some(until_ms.min(w.now.saturating_add(bounds.intent_ttl_ms))),
         }
     }
@@ -104,22 +105,13 @@ impl<'a> Window<'a> {
     fn new(view: &'a Snapshot, policy: &'a ScopePolicy, now: u64) -> Self {
         let max_age = policy.observations.max_source_age_ms;
         let membership_ms = view.membership_stamp(policy, now);
-        let ingress = &view.ingress;
-        let ingress_fresh = view
-            .ingress_observed_at_ms
-            .is_some_and(|at| view.start_ms < at && at <= view.end_ms)
-            && fresh(view.start_ms, now, max_age)
-            && ingress
-                .live_start
-                .checked_add(ingress.arrivals)
-                .is_some_and(|live| live >= ingress.outcomes.total());
         Self {
             view,
             policy,
             now,
             pools: Pool::both(view, policy),
             membership_ms,
-            ingress_fresh,
+            ingress_fresh: ingress_fresh(view, now, max_age),
         }
     }
 
@@ -140,6 +132,9 @@ impl<'a> Window<'a> {
         }
         if view.static_pairs_configured {
             return Err(PairReachabilityUnknown);
+        }
+        if !view.exclusive || view.unattributed_capacity_pressure {
+            return Err(AmbiguousOwnership);
         }
         if pool.inventory != base || !pool.homogeneous {
             return Err(PartialUnit);
@@ -163,15 +158,17 @@ impl<'a> Window<'a> {
             {
                 return Err(InsufficientEvidence);
             }
-            if !pool.fenced || !can_drain(view, &self.pools) {
+            if !pool.fenced || !can_drain(view, role, pool) {
                 return Err(InsufficientHeadroom);
             }
-            if !bounds.drain_supported && !idle(view, &self.pools) {
-                return Err(DrainUnsupported);
+            if !bounds.drain_supported {
+                if !idle(view, &self.pools) {
+                    return Err(DrainUnsupported);
+                }
+                oldest = oldest
+                    .min(self.pools.prefill.oldest_ms)
+                    .min(self.pools.decode.oldest_ms);
             }
-            oldest = oldest
-                .min(self.pools.prefill.oldest_ms)
-                .min(self.pools.decode.oldest_ms);
             desired
                 .max(base.saturating_sub(bounds.max_step_down))
                 .max(min)
@@ -193,7 +190,7 @@ pub struct ControllerHarness {
     strategy: Arc<dyn ScalingStrategy>,
     history: ByRole<History>,
     // Membership emits ordered slots with identities fenced on Pod or registry incarnation.
-    incarnations: Vec<(String, Option<u64>)>,
+    incarnations: ByRole<Vec<(String, Option<u64>)>>,
     last: Option<(u64, u64, Evaluation)>,
 }
 
@@ -208,7 +205,7 @@ impl ControllerHarness {
             epoch,
             strategy,
             history: ByRole::default(),
-            incarnations: Vec::new(),
+            incarnations: ByRole::default(),
             last: None,
         }
     }
@@ -240,24 +237,33 @@ impl ControllerHarness {
                 ..last
             };
         }
-        let ids = view
-            .units
-            .iter()
-            .flat_map(|u| &u.engines)
-            .map(|e| {
-                (
-                    e.incarnation.clone(),
-                    e.telemetry.process_started.map(f64::to_bits),
-                )
-            })
-            .collect::<Vec<_>>();
-        if self.incarnations != ids
-            || self.last.is_none_or(|(seq, end, _)| {
-                seq.checked_add(1) != Some(key.sequence) || end != view.start_ms
-            })
-        {
-            self.history.prefill.run = None;
-            self.history.decode.run = None;
+        let ids = ByRole::from_fn(|role| {
+            view.units
+                .iter()
+                .filter(|u| u.role == role)
+                .flat_map(|u| &u.engines)
+                .map(|e| {
+                    (
+                        e.incarnation.clone(),
+                        e.telemetry.process_started.map(f64::to_bits),
+                    )
+                })
+                .collect()
+        });
+        let gap = self.last.is_none_or(|(seq, end, _)| {
+            seq.checked_add(1) != Some(key.sequence) || end != view.start_ms
+        });
+        if gap || self.incarnations != ids {
+            for role in [Role::Prefill, Role::Decode] {
+                let history = self.history.get_mut(role);
+                let live_shrink = self.policy.bounds.drain_supported
+                    && history
+                        .run
+                        .is_some_and(|run| run.target < history.observed.routable_units);
+                if gap || !live_shrink || self.incarnations.get(role) != ids.get(role) {
+                    history.run = None;
+                }
+            }
         }
         self.incarnations = ids;
         let window = Window::new(view, &self.policy, now);

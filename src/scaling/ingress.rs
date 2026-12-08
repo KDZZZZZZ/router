@@ -3,12 +3,11 @@
 use std::{
     collections::HashMap,
     convert::Infallible,
-    future::{poll_fn, Future},
+    future::Future,
     sync::{
         atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
         Arc, OnceLock,
     },
-    task::Poll,
     time::Duration,
 };
 
@@ -29,81 +28,120 @@ use super::{
         Clock, IngressWindow, Outcome, RouteWindows, SloSpec, SloVerdict, GENERATION_ROUTES,
     },
     frames::PromptMeasure,
-    ScalingRuntime,
+    AmbiguousActivity, ScalingRuntime,
 };
+use crate::{core::Worker, observe as passive};
 use parking_lot::Mutex;
-
-// Capture arrival before admission. Only the concrete P/D dispatch knows which pool owns it.
-tokio::task_local! { static REQUEST: Arc<Binding>; }
 
 struct Admission {
     runtime: Arc<ScalingRuntime>,
     route: &'static str,
     arrived_ms: u64,
-    unowned: OnceLock<()>,
+    requested: OnceLock<String>,
+    pending: AtomicBool,
+    ambiguous: Mutex<Option<AmbiguousActivity>>,
 }
-impl Drop for Admission {
-    fn drop(&mut self) {
-        if self.unowned.get().is_some() {
-            self.runtime.unassigned_work(false);
+impl Admission {
+    fn end_pending(&self, terminal: bool) {
+        if self.pending.swap(false, Ordering::Relaxed) {
+            if terminal {
+                self.runtime
+                    .collection
+                    .unassigned_pressure
+                    .store(true, Ordering::Relaxed);
+            }
+            self.runtime
+                .collection
+                .unassigned_work
+                .fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
-struct Binding {
+
+pub(super) struct Binding {
     handle: OnceLock<RequestHandle>,
     admission: Option<Admission>,
     early_failure: Mutex<Option<Outcome>>,
+    offer: OnceLock<PromptMeasure>,
 }
 
 impl Binding {
-    fn bind(&self, model: Option<&str>) {
-        let (Some(admission), Some(model)) = (&self.admission, model) else {
-            return;
-        };
-        if let Some(scope) = admission.runtime.collection.scopes.get(model) {
-            self.handle
-                .get_or_init(|| scope.ingress.begin(admission.route, admission.arrived_ms));
+    pub(super) fn requested(&self, model: Option<&str>) {
+        if let (Some(a), Some(model)) = (&self.admission, model) {
+            a.requested.get_or_init(|| model.to_owned());
         }
     }
-}
 
-pub(crate) fn bind_model(model: Option<&str>) {
-    let _ = REQUEST.try_with(|binding| binding.bind(model));
-}
-
-/// A model-less request can still be attributed when both selected workers advertise
-/// the same model. While ownership is ambiguous it cannot prove scale-in headroom.
-pub(crate) fn bind_selected(
-    model: Option<&str>,
-    prefill: &dyn crate::core::Worker,
-    decode: &dyn crate::core::Worker,
-) {
-    let _ = REQUEST.try_with(|binding| {
-        if binding.handle.get().is_some() {
+    pub(super) fn selected(&self, prefill: &dyn Worker, decode: &dyn Worker) {
+        let Some(a) = &self.admission else { return };
+        let mut ambiguous = a.ambiguous.lock();
+        if ambiguous.is_some() {
             return;
         }
-        let actual = model.or_else(|| {
-            let p = prefill.model_id();
-            (p != "unknown" && p == decode.model_id()).then_some(p)
-        });
-        binding.bind(actual);
-        if binding.handle.get().is_none() {
-            if let Some(a) = &binding.admission {
-                a.unowned.get_or_init(|| a.runtime.unassigned_work(true));
+        let requested = a.requested.get().map(String::as_str);
+        let owner = a.runtime.selected_owner(requested, prefill, decode);
+        let scope = owner.and_then(|m| a.runtime.collection.scopes.get(m));
+        if let Some(scope) = scope.filter(|scope| {
+            self.handle
+                .get()
+                .is_none_or(|h| Arc::ptr_eq(&h.ingress, &scope.ingress))
+        }) {
+            self.handle.get_or_init(|| {
+                let handle = scope.ingress.begin(a.route, a.arrived_ms);
+                if let Some(measure) = self.offer.get() {
+                    handle.offer(*measure);
+                }
+                if let Some(failure) = self.early_failure.lock().take() {
+                    handle.outcome(failure);
+                }
+                handle
+            });
+        } else {
+            let prior = self.handle.get();
+            if let Some(handle) = prior {
+                handle.indeterminate();
             }
+            // A retry may select a different pool after an earlier owned
+            // attempt. Include the first pool even on a model-less request.
+            let affected = requested.or_else(|| {
+                prior.and_then(|h| {
+                    a.runtime
+                        .collection
+                        .scopes
+                        .iter()
+                        .find(|(_, scope)| Arc::ptr_eq(&h.ingress, &scope.ingress))
+                        .map(|(model, _)| model.as_str())
+                })
+            });
+            *ambiguous = Some(a.runtime.unowned_selection(affected, prefill, decode));
         }
-    });
-}
+        a.end_pending(false);
+    }
 
-pub(crate) fn current() -> Option<RequestHandle> {
-    REQUEST.try_with(|b| b.handle.get().cloned()).ok().flatten()
-}
+    pub(super) fn current(&self) -> Option<&RequestHandle> {
+        if self
+            .admission
+            .as_ref()
+            .is_some_and(|a| a.ambiguous.lock().is_some())
+        {
+            return None;
+        }
+        self.handle.get()
+    }
 
-pub(crate) fn record_failure(outcome: Outcome) {
-    let _ = REQUEST.try_with(|b| match b.handle.get() {
-        Some(handle) => handle.outcome(outcome),
-        None => *b.early_failure.lock() = Some(outcome),
-    });
+    pub(super) fn record_failure(&self, outcome: Outcome) {
+        match self.current() {
+            Some(handle) => handle.outcome(outcome),
+            None => *self.early_failure.lock() = Some(outcome),
+        }
+    }
+
+    pub(super) fn offer(&self, measure: impl FnOnce() -> PromptMeasure) {
+        let offer = self.offer.get_or_init(measure);
+        if let Some(handle) = self.current() {
+            handle.offer(*offer);
+        }
+    }
 }
 
 /// Observe transport EOF/errors regardless of HTTP or application-level headers.
@@ -260,6 +298,7 @@ impl Ingress {
             handle: self.begin("", self.clock.now_ms()).into(),
             admission: None,
             early_failure: Default::default(),
+            offer: OnceLock::new(),
         };
         let mut once = Some(future);
         let service = service_fn(move |_: Request<Body>| {
@@ -277,15 +316,24 @@ pub(crate) async fn observe_routed(
     next: axum::middleware::Next,
 ) -> Response {
     let arrived_ms = runtime.collection.clock.now_ms();
+    // Until physical dispatch, an in-flight request could belong to any
+    // pool. A successful binding clears this gauge without latching pressure.
+    runtime
+        .collection
+        .unassigned_work
+        .fetch_add(1, Ordering::Relaxed);
     let binding = Binding {
         handle: OnceLock::new(),
         admission: Some(Admission {
             runtime,
             route,
             arrived_ms,
-            unowned: OnceLock::new(),
+            requested: OnceLock::new(),
+            pending: AtomicBool::new(true),
+            ambiguous: Mutex::new(None),
         }),
         early_failure: Default::default(),
+        offer: OnceLock::new(),
     };
     observe(binding, request, next).await
 }
@@ -344,7 +392,7 @@ where
         })
         .on_eos(move |_: Option<&HeaderMap>, _: Duration, _: &Span| eof.finish(End::Eof))
         .on_failure(move |(): (), _: Duration, _: &Span| error.finish(End::Error));
-    let Ok(response) = REQUEST.scope(binding, service.oneshot(request)).await;
+    let Ok(response) = passive::scope(binding, service.oneshot(request)).await;
     response.map(Body::new)
 }
 
@@ -367,10 +415,6 @@ impl RequestHandle {
     }
     pub(crate) fn now_ms(&self) -> u64 {
         self.ingress.clock.now_ms()
-    }
-
-    pub(crate) fn offer_exact(&self, tokens: usize) {
-        self.offer(PromptMeasure::Tokens(tokens));
     }
 
     pub(crate) fn offer(&self, measure: PromptMeasure) {
@@ -490,6 +534,10 @@ impl Completion {
         }
         let binding = &self.binding;
         let status = self.status.load(Ordering::Relaxed);
+        if let Some(pending) = &binding.admission {
+            pending.end_pending(true);
+            pending.ambiguous.lock().take();
+        }
         if let Some(handle) = binding.handle.get() {
             handle.finish(status, end);
         } else if let Some(pending) = &binding.admission {
@@ -532,34 +580,15 @@ impl Drop for WaitGuard {
     }
 }
 
-pub(crate) fn enqueued() -> Option<WaitGuard> {
-    REQUEST
-        .try_with(|b| {
-            if let Some(handle) = b.handle.get() {
-                return Some(WaitGuard::new(handle.clone()));
-            }
-            let pending = b.admission.as_ref()?;
-            pending.runtime.unattributed_wait(pending.route, true);
-            Some(WaitGuard::Unbound(pending.runtime.clone(), pending.route))
-        })
-        .ok()
-        .flatten()
-}
-
-pub(crate) async fn observe_wait<F: Future>(future: F) -> F::Output {
-    let Some(handle) = current() else {
-        return future.await;
-    };
-    let mut guard = None;
-    tokio::pin!(future);
-    poll_fn(|cx| match future.as_mut().poll(cx) {
-        Poll::Pending => {
-            guard.get_or_insert_with(|| WaitGuard::new(handle.clone()));
-            Poll::Pending
+impl Binding {
+    pub(super) fn enqueued(&self) -> WaitGuard {
+        if let Some(handle) = self.current() {
+            return WaitGuard::new(handle.clone());
         }
-        ready => ready,
-    })
-    .await
+        let pending = self.admission.as_ref().expect("a bound or routed request");
+        pending.runtime.unattributed_wait(pending.route, true);
+        WaitGuard::Unbound(pending.runtime.clone(), pending.route)
+    }
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -584,7 +613,7 @@ mod tests {
         let body = Body::from_stream(stream::pending::<Result<Bytes, std::io::Error>>());
         let response = ingress
             .observe(async {
-                current().unwrap().stream_started();
+                passive::grpc_producer(true);
                 Response::new(body)
             })
             .await;
@@ -611,19 +640,18 @@ mod tests {
 
         let response = ingress
             .observe(async {
-                let handle = current().unwrap();
-                handle.stream_started();
-                handle.offer(PromptMeasure::Tokens(9));
-                handle.offer(PromptMeasure::PureText);
+                let producer = passive::grpc_producer(true);
+                passive::prefill_tokens(9);
+                passive::prefill_offer(|| None, &serde_json::json!({"prompt": "second offer"}));
                 clock.advance(8);
-                handle.generated_output_at(clock.now_ms());
+                producer.output(producer.received(), || true);
                 clock.advance(4);
                 let closed = ingress.rotate();
                 assert_eq!(closed.overdue_output_gap_now, 1);
                 assert_eq!(closed.prefill_offers.requests(), 1);
                 assert_eq!(closed.prefill_offers.exact_prompt_tokens, 9);
-                handle.generated_output_at(clock.now_ms());
-                handle.stream_completed();
+                producer.output(producer.received(), || true);
+                producer.finished(true);
                 let mut trailers = HeaderMap::new();
                 trailers.insert("x-trailer", "kept".parse().unwrap());
                 let body = Body::from("bytes").with_trailers(future::ready(Some(Ok(trailers))));
@@ -661,9 +689,14 @@ mod tests {
         let ingress = Ingress::new(Arc::new(FakeClock::default()), SloSpec::default());
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let mut call = Box::pin(ingress.observe(async {
-            observe_wait(future::ready(())).await;
+            passive::program_wait(future::ready(Ok(()))).await.unwrap();
             assert_eq!(ingress.rotate().queued_now, 0);
-            observe_wait(rx).await.unwrap();
+            passive::program_wait(async {
+                rx.await.unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
             assert_eq!(ingress.rotate().queued_now, 0);
             Response::new(Body::empty())
         }));
@@ -673,7 +706,7 @@ mod tests {
         drop(call.await);
         assert_eq!(ingress.rotate().outcomes.unobservable, 1);
         let mut call = Box::pin(ingress.observe(async {
-            observe_wait(future::pending::<()>()).await;
+            let _ = passive::program_wait(future::pending::<Result<(), _>>()).await;
             unreachable!()
         }));
         assert!(futures::poll!(&mut call).is_pending());

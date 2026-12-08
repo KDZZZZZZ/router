@@ -4,18 +4,16 @@ pub mod contract;
 pub(crate) mod frames;
 pub mod harness;
 pub mod ingress;
+mod inventory;
+mod k8s;
 pub mod membership;
+pub(crate) mod observe;
 pub mod publish;
 pub mod strategy;
 
-use axum::{
-    extract::{Request, State},
-    middleware::Next,
-    response::Response,
-};
 use parking_lot::{Mutex, RwLock};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
@@ -26,17 +24,20 @@ use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle, time::MissedTickBehavio
 use uuid::Uuid;
 
 use crate::{
-    routers::{http::vllm_pd_router::VllmPDRouter, RouterTrait},
-    service_discovery::DiscoveryHandle,
+    core::{Worker, WorkerType},
+    routers::{http::vllm_pd_router::VllmPDRouter, router_manager::RouterManager, RouterTrait},
+    server::AppState,
+    service_discovery::{ServiceDiscoveryConfig, TrackedPodLedger},
 };
 use collect::WorkerCollector;
 use contract::{
-    Clock, Evaluation, Outcome, ScalingConfig, ScalingStrategy, ScopePolicy, Snapshot,
-    StrategySpec, GENERATION_ROUTES,
+    Clock, Evaluation, MetricsStatus, Outcome, ScalingConfig, ScalingStrategy, ScopePolicy,
+    Snapshot, StrategySpec, SystemClock,
 };
 use harness::ControllerHarness;
 use ingress::Ingress;
-use membership::{reconcile, Membership};
+use k8s::{PodCollector, PodIdentities};
+use membership::Membership;
 use publish::prometheus;
 
 pub struct PublishedWindow {
@@ -49,6 +50,8 @@ struct Scope {
     ingress: Arc<Ingress>,
     harness: Mutex<ControllerHarness>,
     latest: RwLock<Arc<PublishedWindow>>,
+    activity: Arc<Activity>,
+    basis: RwLock<Option<Basis>>,
 }
 
 impl Scope {
@@ -66,6 +69,8 @@ impl Scope {
         Self {
             ingress: Ingress::new(clock, policy.slo),
             policy,
+            activity: Arc::default(),
+            basis: RwLock::default(),
             harness: Mutex::new(harness),
             latest: RwLock::new(Arc::new(PublishedWindow {
                 snapshot,
@@ -95,6 +100,7 @@ impl Scope {
             ingress,
             routes,
             unattributed_capacity_pressure: pressure,
+            exclusive: membership.exclusive,
             ingress_observed_at_ms: Some(end_ms),
             units: membership.units,
             reservations: membership.reservations,
@@ -124,11 +130,15 @@ impl Scope {
 pub struct ScalingRuntime {
     collection: Arc<Collection>,
     task: JoinHandle<()>,
+    pod_task: Option<JoinHandle<()>>,
 }
 
 impl Drop for ScalingRuntime {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(task) = &self.pod_task {
+            task.abort();
+        }
         *self.collection.publishing.lock() = false;
         for scope in self.collection.scopes.values() {
             prometheus::withdraw(&scope.policy);
@@ -137,88 +147,72 @@ impl Drop for ScalingRuntime {
 }
 
 impl ScalingRuntime {
-    pub fn start(
+    pub(crate) fn start(
         config: ScalingConfig,
-        router: Arc<dyn RouterTrait>,
-        client: reqwest::Client,
-        api_key: Option<String>,
-        discovery: Option<DiscoveryHandle>,
-        clock: Arc<dyn Clock>,
+        app: &AppState,
+        discovery: Option<(ServiceDiscoveryConfig, TrackedPodLedger)>,
     ) -> Result<Option<Arc<Self>>, String> {
-        Self::start_with_strategies(
-            config,
-            router,
-            client,
-            api_key,
-            discovery,
-            clock,
-            BTreeMap::new(),
-        )
-    }
-
-    pub(crate) fn start_with_strategies(
-        config: ScalingConfig,
-        router: Arc<dyn RouterTrait>,
-        client: reqwest::Client,
-        api_key: Option<String>,
-        discovery: Option<DiscoveryHandle>,
-        clock: Arc<dyn Clock>,
-        mut strategies: BTreeMap<String, Arc<dyn ScalingStrategy>>,
-    ) -> Result<Option<Arc<Self>>, String> {
-        config.validate()?;
         if !config.enabled {
             return Ok(None);
         }
+        config.validate()?;
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock::default());
+        let manager = app.router_manager.clone();
+        let router = match &manager {
+            Some(manager) => manager.pd_router().ok_or("no managed P/D router")?,
+            None => app.router.clone(),
+        };
         if !router.as_any().is::<VllmPDRouter>() {
             return Err("enabled scaling requires a concrete vLLM P/D router".into());
         }
-        if let Some(handle) = &discovery {
-            handle.limit_observation_age(
-                config
-                    .scopes
-                    .iter()
-                    .map(|s| s.observations.max_source_age_ms)
-                    .min()
-                    .unwrap(),
-            );
-        }
+        let discovery = discovery.map(|(config_sd, ledger)| {
+            let age = config
+                .scopes
+                .iter()
+                .map(|s| s.observations.max_source_age_ms)
+                .min()
+                .unwrap();
+            (
+                Arc::new(PodCollector::new(config_sd, Duration::from_millis(age))),
+                ledger,
+            )
+        });
+        let pod_task = discovery.as_ref().map(|(pods, _)| {
+            let pods = pods.clone();
+            tokio::spawn(async move {
+                pods.run().await;
+            })
+        });
         let epoch = Uuid::new_v4();
         let mut scopes = BTreeMap::new();
         for policy in config.scopes {
-            let strategy = strategies
-                .remove(&policy.id)
-                .unwrap_or_else(|| match policy.strategy {
-                    StrategySpec::ObserveOnly => Arc::new(contract::ObserveOnly),
-                    StrategySpec::Reactive(params) => {
-                        Arc::new(strategy::ReactiveStrategy::new(params))
-                    }
-                });
+            let strategy: Arc<dyn ScalingStrategy> = match policy.strategy {
+                StrategySpec::ObserveOnly => Arc::new(contract::ObserveOnly),
+                StrategySpec::Reactive(params) => Arc::new(strategy::ReactiveStrategy::new(params)),
+            };
             scopes.insert(
                 policy.binding.model.clone(),
                 Scope::new(policy, epoch, clock.clone(), strategy),
             );
         }
-        if let Some((id, _)) = strategies.first_key_value() {
-            return Err(format!("strategy provided for unknown scope {id}"));
-        }
         let collection = Arc::new(Collection {
             scopes,
             router,
             discovery,
+            manager,
+            identities: Mutex::default(),
             clock: clock.clone(),
             metrics_bases: config.metrics_bases,
-            workers: AsyncMutex::new(WorkerCollector::new(client, api_key, clock)),
+            workers: AsyncMutex::new(WorkerCollector::new(
+                app.context.client.clone(),
+                app.context.router_config.api_key.clone(),
+                clock,
+            )),
             actuation_enabled: config.actuation_enabled,
             publishing: Mutex::new(true),
             unassigned_pressure: AtomicBool::new(false),
             unassigned_work: AtomicU64::new(0),
         });
-        if collection.scopes.len() > 1 && !overlapping_pools(&collection.capture()).is_empty() {
-            return Err(
-                "scaling scopes share physical workers; configure one canonical model per pool"
-                    .into(),
-            );
-        }
         publish::describe();
         for scope in collection.scopes.values() {
             prometheus::withdraw(&scope.policy);
@@ -233,7 +227,11 @@ impl ScalingRuntime {
                 periodic.tick(&mut workers).await;
             }
         });
-        Ok(Some(Arc::new(Self { collection, task })))
+        Ok(Some(Arc::new(Self {
+            collection,
+            task,
+            pod_task,
+        })))
     }
 
     fn scope(&self, id: &str) -> Option<&Scope> {
@@ -251,6 +249,64 @@ impl ScalingRuntime {
         Some(scope.latest.read().clone())
     }
 
+    fn selected_owner(
+        &self,
+        requested: Option<&str>,
+        prefill: &dyn Worker,
+        decode: &dyn Worker,
+    ) -> Option<&str> {
+        let model = prefill.model_id();
+        if !inventory::named(model)
+            || decode.model_id() != model
+            || requested.is_some_and(|m| m != model)
+            || !matches!(prefill.worker_type(), WorkerType::Prefill { .. })
+            || decode.worker_type() != WorkerType::Decode
+        {
+            return None;
+        }
+        let (key, scope) = self.collection.scopes.get_key_value(model)?;
+        if !self.collection.basis_current(scope) {
+            return None;
+        }
+        // Program may retain a same-URL Arc across a live registry replacement.
+        let registry = self.collection.pd().worker_registry();
+        [prefill, decode]
+            .iter()
+            .all(|w| {
+                registry
+                    .get_by_url(w.url())
+                    .is_some_and(|live| std::ptr::addr_eq(live.as_ref(), *w))
+            })
+            .then_some(key)
+    }
+
+    fn unowned_selection(
+        &self,
+        requested: Option<&str>,
+        prefill: &dyn Worker,
+        decode: &dyn Worker,
+    ) -> AmbiguousActivity {
+        let names = [prefill.model_id(), decode.model_id()];
+        let all = names.iter().any(|m| !inventory::named(m))
+            || names
+                .iter()
+                .filter_map(|m| self.collection.scopes.get(*m))
+                .any(|s| !self.collection.basis_current(s));
+        let scopes =
+            self.collection.scopes.iter().filter(|(m, _)| {
+                all || names.contains(&m.as_str()) || requested == Some(m.as_str())
+            });
+        let guards = scopes
+            .map(|(_, s)| {
+                s.activity.live.fetch_add(1, Ordering::AcqRel);
+                s.activity.latched.store(true, Ordering::Release);
+                self.collection.withdraw_if_leased(s);
+                s.activity.clone()
+            })
+            .collect();
+        AmbiguousActivity(guards)
+    }
+
     fn unassigned_work(&self, enter: bool) {
         let collection = &self.collection;
         if enter {
@@ -258,6 +314,9 @@ impl ScalingRuntime {
                 .unassigned_pressure
                 .store(true, Ordering::Relaxed);
             collection.unassigned_work.fetch_add(1, Ordering::Relaxed);
+            for s in collection.scopes.values() {
+                collection.withdraw_if_leased(s);
+            }
         } else {
             collection.unassigned_work.fetch_sub(1, Ordering::Relaxed);
         }
@@ -282,7 +341,9 @@ struct Collection {
     // Key by canonical model for the request path. Admin reads use the URL-safe scope ID.
     scopes: BTreeMap<String, Scope>,
     router: Arc<dyn RouterTrait>,
-    discovery: Option<DiscoveryHandle>,
+    discovery: Option<(Arc<PodCollector>, TrackedPodLedger)>,
+    manager: Option<Arc<RouterManager>>,
+    identities: Mutex<PodIdentities>,
     clock: Arc<dyn Clock>,
     metrics_bases: BTreeMap<String, String>,
     workers: AsyncMutex<WorkerCollector>,
@@ -292,46 +353,114 @@ struct Collection {
     unassigned_work: AtomicU64,
 }
 
-// A wildcard registration or reused Pod must not give two scopes authority over the same replica.
-fn overlapping_pools(plans: &[(Membership, Option<u64>)]) -> BTreeSet<usize> {
-    let mut owners = HashMap::new();
-    let mut overlaps = BTreeSet::new();
-    for (i, (membership, _)) in plans.iter().enumerate() {
-        for key in membership.physical_keys() {
-            if let Some(prev) = owners.insert(key, i) {
-                if prev != i {
-                    overlaps.extend([prev, i]);
-                }
-            }
+#[derive(Default)]
+struct Activity {
+    live: AtomicU64,
+    latched: AtomicBool,
+}
+
+struct AmbiguousActivity(Vec<Arc<Activity>>);
+impl Drop for AmbiguousActivity {
+    fn drop(&mut self) {
+        for a in &self.0 {
+            a.live.fetch_sub(1, Ordering::AcqRel);
         }
     }
-    overlaps
+}
+
+#[derive(Clone, Copy)]
+struct Basis {
+    registry: u64,
+    pod_revision: Option<u64>,
+    fresh_until: u64,
 }
 
 impl Collection {
-    fn capture(&self) -> Vec<(Membership, Option<u64>)> {
-        let pd = self
-            .router
+    fn pd(&self) -> &VllmPDRouter {
+        self.router
             .as_any()
-            .downcast_ref::<VllmPDRouter>()
-            .expect("validated P/D router");
+            .downcast_ref()
+            .expect("validated P/D router")
+    }
+
+    fn basis_current(&self, scope: &Scope) -> bool {
+        scope.basis.read().is_some_and(|b| {
+            self.clock.now_ms() < b.fresh_until
+                && self.pd().worker_registry().revision() == b.registry
+                && self.manager.as_ref().is_none_or(|m| m.router_count() == 1)
+                && self.discovery.as_ref().is_none_or(|(pods, _)| {
+                    let p = pods.snapshot();
+                    p.synced && Some(p.revision) == b.pod_revision
+                })
+        })
+    }
+
+    fn withdraw_if_leased(&self, scope: &Scope) {
+        let latest = scope.latest.read();
+        if self.actuation_enabled
+            && [
+                latest.evaluation.recommendation.prefill,
+                latest.evaluation.recommendation.decode,
+            ]
+            .iter()
+            .any(|d| d.valid_until_ms.is_some())
+        {
+            prometheus::withdraw(&scope.policy);
+        }
+    }
+
+    fn capture(&self) -> Vec<(Membership, Option<u64>, Basis)> {
+        let raw = self.pd().routing_snapshot();
+        let pods = self.discovery.as_ref().map(|(collector, ledger)| {
+            let pods = collector.snapshot();
+            let tracked = ledger.snapshot();
+            self.identities.lock().join(&pods, tracked.as_ref(), &raw)
+        });
+        let now = self.clock.now_ms();
+        let pod_stamp = pods
+            .as_ref()
+            .and_then(|p| p.observed_at)
+            .and_then(|t| self.clock.monotonic_ms_at(t));
+        let mut parts = inventory::partition(
+            &raw,
+            pods.as_ref(),
+            self.scopes.keys().cloned(),
+            &self.metrics_bases,
+        );
+        let (rev, end_rev) = raw.registry_revision;
+        let exclusive_router = self.manager.as_ref().is_none_or(|m| m.router_count() == 1);
         self.scopes
-            .values()
-            .map(|scope| {
-                let binding = &scope.policy.binding;
-                let view = pd.scaling_view(&binding.model).inspect_err(|error| {
-                    tracing::warn!(%error, scope = %scope.policy.id, "Scaling membership unavailable");
-                });
-                let now = self.clock.now_ms();
-                let stamp = view.as_ref().ok().map(|_| now);
-                let members = reconcile(
-                    view.unwrap_or_default(),
-                    self.discovery.as_ref(),
-                    &binding.model,
-                    &binding.dp_size,
-                    self.clock.as_ref(),
-                );
-                (members, stamp)
+            .iter()
+            .map(|(model, scope)| {
+                let mut members = parts
+                    .remove(model)
+                    .expect("partition for configured model")
+                    .reconcile(
+                        model,
+                        &scope.policy.binding.dp_size,
+                        rev,
+                        pods.as_ref(),
+                        pod_stamp,
+                        raw.configured_pairs,
+                    );
+                members.exclusive &= exclusive_router;
+                let max_age = scope.policy.observations.max_source_age_ms;
+                let fresh_until = pod_stamp.unwrap_or(now).min(now).saturating_add(max_age);
+                let stamp = (rev == end_rev
+                    && (!members.pod_source.configured
+                        || (members.pod_source.synced
+                            && pod_stamp.is_some()
+                            && now < fresh_until)))
+                    .then_some(now);
+                (
+                    members,
+                    stamp,
+                    Basis {
+                        registry: rev,
+                        pod_revision: pods.as_ref().map(|p| p.revision),
+                        fresh_until,
+                    },
+                )
             })
             .collect()
     }
@@ -340,54 +469,42 @@ impl Collection {
         let before = self.capture();
         let targets: Vec<_> = before
             .iter()
-            .flat_map(|(m, _)| m.targets.iter().map(|(_, _, e)| e.clone()))
+            .flat_map(|(m, _, _)| m.targets.iter().map(|(_, _, e)| e.clone()))
             .collect();
         let mut batch = collector
             .collect(&targets, &self.metrics_bases)
             .await
             .into_iter();
         let after = self.capture();
-        let mut conflicts = overlapping_pools(&before);
-        conflicts.extend(overlapping_pools(&after));
         let publishing = self.publishing.lock();
         if !*publishing {
             return;
         }
         let pressure = self.unassigned_pressure.swap(false, Ordering::Relaxed)
             || self.unassigned_work.load(Ordering::Relaxed) != 0;
-        for (i, (scope, (mut current, mut stamp))) in self.scopes.values().zip(after).enumerate() {
-            let (initial, first_stamp) = &before[i];
+        for (i, (scope, (mut current, mut stamp, basis))) in
+            self.scopes.values().zip(after).enumerate()
+        {
+            let (initial, first_stamp, _) = &before[i];
             let samples = batch.by_ref().take(initial.targets.len());
-            if conflicts.contains(&i)
-                || first_stamp.is_none()
-                || stamp.is_none()
-                || !initial.same_basis(&current)
-            {
+            if first_stamp.is_none() || stamp.is_none() || !initial.same_basis(&current) {
                 stamp = None;
                 collector.invalidate(initial.targets.iter().map(|(_, _, t)| t));
                 samples.for_each(drop);
             } else {
                 for ((unit, rank, _), sample) in current.targets.iter().zip(samples) {
+                    current.exclusive &= sample.metrics_status != MetricsStatus::AmbiguousTarget;
                     current.units[*unit].engines[*rank].telemetry = sample;
                 }
             }
-            scope.publish(current, stamp, pressure, self);
+            *scope.basis.write() = stamp.filter(|_| current.exclusive).map(|_| basis);
+            let ambiguous = scope.activity.latched.swap(false, Ordering::AcqRel)
+                || scope.activity.live.load(Ordering::Acquire) != 0;
+            scope.publish(current, stamp, pressure || ambiguous, self);
         }
     }
 }
 
-pub(crate) async fn observe_ingress(
-    State(runtime): State<Arc<ScalingRuntime>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    if request.method() == http::Method::POST {
-        if let Some(route) = GENERATION_ROUTES
-            .into_iter()
-            .find(|r| *r == request.uri().path())
-        {
-            return ingress::observe_routed(runtime, route, request, next).await;
-        }
-    }
-    next.run(request).await
-}
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod routing_tests;

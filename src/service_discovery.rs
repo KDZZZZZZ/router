@@ -1,21 +1,19 @@
-use crate::{
-    routers::RouterTrait,
-    scaling::contract::{Lifecycle, Role},
-};
+use crate::routers::RouterTrait;
 
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use k8s_openapi::api::core::v1::Pod;
 use kube::{
     api::Api,
-    runtime::watcher::{watcher, Config, Event},
+    runtime::watcher::{watcher, Config},
+    runtime::WatchStreamExt,
     Client,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
 use rustls;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::task;
 use tokio::time;
 use tracing::{debug, error, info, warn};
@@ -64,213 +62,23 @@ pub enum PodType {
 /// Retains the *registration-time* URL and PD role so that removal is exact
 /// even when the pod's IP or labels have changed since it was first added.
 #[derive(Debug, Clone)]
-struct TrackedPod {
+pub(crate) struct TrackedPod {
     /// The worker URL that was registered in the router (`http://<ip>:<port>`).
-    worker_url: String,
+    pub(crate) worker_url: String,
     /// The PD role at registration time.
-    pod_type: Option<PodType>,
+    pub(crate) pod_type: Option<PodType>,
     /// The Kubernetes pod UID at registration time.
-    uid: Option<String>,
+    pub(crate) uid: Option<String>,
 }
 
-/// Identity and readiness before the routing registry can see an IP or a DP rank.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DiscoveredPod {
-    pub uid: String,
-    pub incarnation: String,
-    pub role: Role,
-    pub address: Option<SocketAddr>,
-    pub lifecycle: Lifecycle,
-    pub model: Option<String>,
-    registered: bool,
-}
-
-impl DiscoveredPod {
-    pub(crate) fn routing_state(&self) -> Lifecycle {
-        if self.lifecycle == Lifecycle::Routable && !self.registered {
-            Lifecycle::Starting
-        } else {
-            self.lifecycle
-        }
-    }
-
-    fn from_pod(pod: &Pod, config: &ServiceDiscoveryConfig) -> Option<Self> {
-        let role = match PodInfo::pod_type(pod, config) {
-            PodType::Prefill => Role::Prefill,
-            PodType::Decode => Role::Decode,
-            PodType::Regular => return None,
-        };
-        pod.metadata.name.as_ref()?;
-        let uid = pod.metadata.uid.clone()?;
-        let status = pod.status.as_ref();
-        let address = status
-            .and_then(|s| s.pod_ip.as_deref())
-            .and_then(|ip| ip.parse::<IpAddr>().ok());
-        let lifecycle = if pod.metadata.deletion_timestamp.is_some() {
-            Lifecycle::Draining
-        } else {
-            match status.and_then(|s| s.phase.as_deref()) {
-                Some("Running") if PodInfo::ready(pod) && address.is_some() => Lifecycle::Routable,
-                Some("Running") => Lifecycle::Starting,
-                None | Some("Pending")
-                    if address.is_some()
-                        || pod.spec.as_ref().is_some_and(|s| s.node_name.is_some()) =>
-                {
-                    Lifecycle::Starting
-                }
-                None | Some("Pending") => Lifecycle::Pending,
-                _ => Lifecycle::Unhealthy,
-            }
-        };
-        let restarts: BTreeMap<_, _> = status
-            .and_then(|s| s.container_statuses.as_ref())
-            .into_iter()
-            .flatten()
-            .map(|c| (&c.name, c.restart_count))
-            .collect();
-        let mut incarnation = format!("pod/{uid}/{role:?}");
-        for (name, count) in restarts {
-            use std::fmt::Write;
-            write!(incarnation, "/{name}={count}").expect("writing to String");
-        }
-        Some(Self {
-            uid,
-            incarnation,
-            role,
-            lifecycle,
-            registered: false,
-            address: address.map(|ip| SocketAddr::new(ip, config.port)),
-            model: pod
-                .metadata
-                .annotations
-                .as_ref()
-                .and_then(|a| a.get("model_id"))
-                .or_else(|| pod.metadata.labels.as_ref()?.get("model_id"))
-                .cloned(),
-        })
-    }
-}
-
+/// Read-only access to the registration-time identity ledger.
 #[derive(Clone, Default)]
-pub(crate) struct DiscoverySnapshot {
-    pub pods: Arc<BTreeMap<String, DiscoveredPod>>,
-    pub observed_at: Option<Instant>,
-    pub synced: bool,
-    pub revision: u64,
-}
+pub(crate) struct TrackedPodLedger(Arc<Mutex<HashMap<String, TrackedPod>>>);
 
-#[derive(Default)]
-struct DiscoveryState {
-    live: DiscoverySnapshot,
-    staging: BTreeMap<String, DiscoveredPod>,
-    max_idle: Option<Duration>,
-}
-
-/// Shared reader for the service discovery task's last complete list and subsequent events.
-#[derive(Clone, Default)]
-pub struct DiscoveryHandle {
-    state: Arc<parking_lot::RwLock<DiscoveryState>>,
-    age_changed: Arc<tokio::sync::Notify>,
-}
-
-impl DiscoveryHandle {
-    pub(crate) fn snapshot(&self) -> DiscoverySnapshot {
-        self.state.read().live.clone()
+impl TrackedPodLedger {
+    pub(crate) fn snapshot(&self) -> Option<HashMap<String, TrackedPod>> {
+        self.0.try_lock().ok().map(|rows| rows.clone())
     }
-
-    pub(crate) fn limit_observation_age(&self, max_age_ms: u64) {
-        let interval = Duration::from_millis(max_age_ms.div_ceil(2));
-        let mut state = self.state.write();
-        state.max_idle = Some(state.max_idle.map_or(interval, |prior| prior.min(interval)));
-        self.age_changed.notify_one();
-    }
-
-    fn invalidate(&self) {
-        let mut state = self.state.write();
-        state.live.synced = false;
-        state.live.revision += 1;
-        state.staging.clear();
-    }
-
-    // A same-IP replacement can appear Ready while async deregistration of the
-    // old UID is still in flight. Only the registration owner confirms the join.
-    fn registered(&self, key: &str, listing: bool) {
-        let mut state = self.state.write();
-        if listing {
-            if let Some(pod) = state.staging.get_mut(key) {
-                pod.registered = true;
-            }
-        } else if state.live.pods.get(key).is_some_and(|p| !p.registered) {
-            Arc::make_mut(&mut state.live.pods)
-                .get_mut(key)
-                .unwrap()
-                .registered = true;
-            state.live.revision += 1;
-        }
-    }
-
-    fn project(&self, event: &Event<Pod>, config: &ServiceDiscoveryConfig) {
-        let mut state = self.state.write();
-        match event {
-            Event::Init => {
-                state.staging.clear();
-                state.live.synced = false;
-                state.live.revision += 1;
-                return;
-            }
-            Event::InitApply(pod) => {
-                if let Some(record) = DiscoveredPod::from_pod(pod, config) {
-                    state.staging.insert(raw_key(pod), record);
-                }
-                return;
-            }
-            Event::InitDone => {
-                state.live.pods = Arc::new(std::mem::take(&mut state.staging));
-                state.live.synced = true;
-                state.live.revision += 1;
-            }
-            Event::Apply(pod) => {
-                let key = raw_key(pod);
-                let mut next = DiscoveredPod::from_pod(pod, config);
-                if let (Some(old), Some(new)) = (state.live.pods.get(&key), &mut next) {
-                    new.registered = old.registered
-                        && old.uid == new.uid
-                        && old.address == new.address
-                        && old.role == new.role
-                        && new.lifecycle == Lifecycle::Routable;
-                }
-                if state.live.pods.get(&key) != next.as_ref() {
-                    let pods = Arc::make_mut(&mut state.live.pods);
-                    if let Some(record) = next {
-                        pods.insert(key, record);
-                    } else {
-                        pods.remove(&key);
-                    }
-                    state.live.revision += 1;
-                }
-            }
-            Event::Delete(pod) => {
-                let key = raw_key(pod);
-                if state
-                    .live
-                    .pods
-                    .get(&key)
-                    .is_some_and(|p| Some(&p.uid) == pod.metadata.uid.as_ref())
-                {
-                    Arc::make_mut(&mut state.live.pods).remove(&key);
-                    state.live.revision += 1;
-                }
-            }
-        }
-        state.live.observed_at = Some(Instant::now());
-    }
-}
-
-fn raw_key(pod: &Pod) -> String {
-    PodInfo::pod_key_from_meta(
-        pod.metadata.namespace.as_deref(),
-        pod.metadata.name.as_deref(),
-    )
 }
 
 /// Represents a Kubernetes pod's information used for worker management
@@ -302,23 +110,6 @@ impl PodInfo {
             .is_some_and(|labels| selector.iter().all(|(k, v)| labels.get(k) == Some(v)))
     }
 
-    fn pod_type(pod: &Pod, config: &ServiceDiscoveryConfig) -> PodType {
-        if config.pd_mode && Self::matches_selector(pod, &config.prefill_selector) {
-            PodType::Prefill
-        } else if config.pd_mode && Self::matches_selector(pod, &config.decode_selector) {
-            PodType::Decode
-        } else {
-            PodType::Regular
-        }
-    }
-
-    fn ready(pod: &Pod) -> bool {
-        pod.status
-            .as_ref()
-            .and_then(|s| s.conditions.as_ref())
-            .is_some_and(|cs| cs.iter().any(|c| c.type_ == "Ready" && c.status == "True"))
-    }
-
     /// Check if a pod should be included in service discovery
     pub fn should_include(pod: &Pod, config: &ServiceDiscoveryConfig) -> bool {
         if config.pd_mode {
@@ -328,7 +119,8 @@ impl PodInfo {
                 return false;
             }
             // In PD mode, pod must match either prefill or decode selector
-            Self::pod_type(pod, config) != PodType::Regular
+            Self::matches_selector(pod, &config.prefill_selector)
+                || Self::matches_selector(pod, &config.decode_selector)
         } else {
             // In regular mode, pod must match the general selector
             if config.selector.is_empty() {
@@ -361,14 +153,37 @@ impl PodInfo {
     /// Unified PodInfo creation with optional PD configuration
     pub fn from_pod(pod: &Pod, config: Option<&ServiceDiscoveryConfig>) -> Option<Self> {
         let name = pod.metadata.name.clone()?;
-        let status = pod.status.as_ref()?;
-        let pod_ip = status.pod_ip.as_ref()?.parse().ok()?;
-        let is_ready = Self::ready(pod);
-        let pod_status = status
-            .phase
-            .clone()
-            .unwrap_or_else(|| "Unknown".to_string());
-        let pod_type = config.map(|cfg| Self::pod_type(pod, cfg));
+        let status = pod.status.clone()?;
+        let pod_ip: IpAddr = status.pod_ip?.parse().ok()?;
+
+        let is_ready = if let Some(conditions) = &status.conditions {
+            conditions
+                .iter()
+                .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+        } else {
+            false
+        };
+
+        let pod_status = status.phase.unwrap_or_else(|| "Unknown".to_string());
+
+        // Determine pod type based on labels if config is provided and in PD mode
+        let pod_type = if let Some(config) = config {
+            if config.pd_mode {
+                // Use simplified helper methods for cleaner logic
+                if Self::matches_selector(pod, &config.prefill_selector) {
+                    Some(PodType::Prefill)
+                } else if Self::matches_selector(pod, &config.decode_selector) {
+                    Some(PodType::Decode)
+                } else {
+                    Some(PodType::Regular)
+                }
+            } else {
+                Some(PodType::Regular)
+            }
+        } else {
+            // No config provided, default to None (for backwards compatibility)
+            None
+        };
 
         // Extract bootstrap port from annotations for prefill pods
         let bootstrap_port = if matches!(pod_type, Some(PodType::Prefill)) {
@@ -422,13 +237,13 @@ pub async fn start_service_discovery(
     config: ServiceDiscoveryConfig,
     router: Arc<dyn RouterTrait>,
 ) -> Result<task::JoinHandle<()>, kube::Error> {
-    start_service_discovery_with_handle(config, router, None).await
+    start_service_discovery_with_ledger(config, router, None).await
 }
 
-pub async fn start_service_discovery_with_handle(
+pub(crate) async fn start_service_discovery_with_ledger(
     config: ServiceDiscoveryConfig,
     router: Arc<dyn RouterTrait>,
-    discovery: Option<DiscoveryHandle>,
+    ledger: Option<TrackedPodLedger>,
 ) -> Result<task::JoinHandle<()>, kube::Error> {
     // Don't initialize anything if service discovery is disabled
     if !config.enabled {
@@ -446,6 +261,15 @@ pub async fn start_service_discovery_with_handle(
     // Initialize Kubernetes client
     let client = Client::try_default().await?;
 
+    Ok(spawn_watcher(config, router, client, ledger))
+}
+
+fn spawn_watcher(
+    config: ServiceDiscoveryConfig,
+    router: Arc<dyn RouterTrait>,
+    client: Client,
+    ledger: Option<TrackedPodLedger>,
+) -> task::JoinHandle<()> {
     // Log the appropriate selectors based on mode
     if config.pd_mode {
         let prefill_selector = config
@@ -481,12 +305,11 @@ pub async fn start_service_discovery_with_handle(
     }
 
     // Create the task that will run in the background
-    let handle = task::spawn(async move {
+    task::spawn(async move {
         // Track pods by namespace-qualified key ("namespace/name") so same-name pods in
         // different namespaces are isolated. Each entry stores the URL and PD role captured
         // at registration time, ensuring accurate rank-aware removal even after label changes.
-        let tracked_pods: Arc<Mutex<HashMap<String, TrackedPod>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let tracked_pods = ledger.map(|reader| reader.0).unwrap_or_default();
 
         // Create a watcher for pods
         let pods: Api<Pod> = if let Some(namespace) = &config.namespace {
@@ -497,131 +320,111 @@ pub async fn start_service_discovery_with_handle(
 
         debug!("K8s service discovery initialized");
 
+        // Create Arcs for configuration data
+        let config_arc = Arc::new(config.clone());
+        let port = config.port;
+
         let mut retry_delay = Duration::from_secs(1);
+        const MAX_RETRY_DELAY: Duration = Duration::from_secs(300); // 5 minutes max
+
         loop {
-            let stream = watcher(pods.clone(), Config::default());
-            futures::pin_mut!(stream);
-            let mut absent = HashSet::new();
-            loop {
-                let result = if let Some(handle) = &discovery {
-                    let max_idle = {
-                        let state = handle.state.read();
-                        if state.live.synced {
-                            state.max_idle
-                        } else {
-                            None
-                        }
-                    };
-                    // Embedders can start scaling after the watch is already quiet.
-                    tokio::select! {
-                        () = handle.age_changed.notified() => continue,
-                        result = async {
-                            if let Some(age) = max_idle {
-                                let idle = config.check_interval.min(age).max(Duration::from_secs(1));
-                                time::timeout(idle, stream.next()).await
-                            } else {
-                                Ok(stream.next().await)
-                            }
-                        } => result,
-                    }
-                } else {
-                    Ok(stream.next().await)
-                };
-                let event = match result {
-                    Ok(Some(Ok(event))) => event,
-                    other => {
-                        if let Some(handle) = &discovery {
-                            handle.invalidate();
-                        }
-                        // A quiet watch has no proof of freshness. Relist immediately
-                        // on idle timeout; transport errors and EOF use bounded backoff.
-                        if let Ok(result) = other {
-                            if let Some(Err(error)) = result {
-                                warn!(%error, "Kubernetes Pod watch interrupted");
-                            }
-                            time::sleep(retry_delay).await;
-                            retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
-                        }
-                        break;
-                    }
-                };
-                if let Some(handle) = &discovery {
-                    handle.project(&event, &config);
-                }
-                let listing = matches!(&event, Event::InitApply(_));
-                match event {
-                    Event::Init => {
-                        if let Ok(tracked) = tracked_pods.lock() {
-                            absent = tracked.keys().cloned().collect();
-                        }
-                    }
-                    Event::InitDone => {
-                        retry_delay = Duration::from_secs(1);
-                        for key in absent.drain() {
-                            evict(&key, None, &tracked_pods, &router, config.pd_mode).await;
-                        }
-                    }
-                    Event::Delete(pod) => {
-                        if let Some(uid) = pod.metadata.uid.as_deref() {
-                            evict(
-                                &raw_key(&pod),
-                                Some(uid),
-                                &tracked_pods,
-                                &router,
-                                config.pd_mode,
-                            )
-                            .await;
-                        }
-                    }
-                    Event::Apply(pod) | Event::InitApply(pod) => {
-                        let key = raw_key(&pod);
-                        absent.remove(&key);
-                        if !tracked_pods
-                            .lock()
-                            .is_ok_and(|m| PodInfo::should_allow_event(&pod, &config, &m))
-                        {
-                            continue;
-                        }
-                        let deleting = pod.metadata.deletion_timestamp.is_some();
-                        if let Some(info) = PodInfo::from_pod(&pod, Some(&config)) {
-                            if deleting && !listing {
-                                handle_pod_deletion(
-                                    &info,
-                                    tracked_pods.clone(),
-                                    router.clone(),
-                                    config.pd_mode,
-                                )
-                                .await;
-                            } else if handle_pod_event(
-                                &info,
-                                tracked_pods.clone(),
-                                router.clone(),
-                                config.port,
-                                config.pd_mode,
-                                !deleting && PodInfo::should_include(&pod, &config),
-                            )
-                            .await
-                            {
-                                if let Some(handle) = &discovery {
-                                    handle.registered(&key, listing);
-                                }
-                            }
-                        } else {
-                            // A same-name replacement can be observed before it has an IP.
-                            let uid = if deleting && !listing {
-                                pod.metadata.uid.as_deref()
+            // Create a watcher with the proper parameters according to the kube-rs API
+            let watcher_config = Config::default();
+            let watcher_stream = watcher(pods.clone(), watcher_config).applied_objects();
+
+            // Clone Arcs for the closures
+            let config_clone = Arc::clone(&config_arc);
+            let tracked_pods_clone = Arc::clone(&tracked_pods);
+
+            // Stream firewall: only allow pods that match the selector or are currently tracked
+            let filtered_stream = watcher_stream.filter_map(move |obj_res| {
+                let config_inner = Arc::clone(&config_clone);
+                let tracked_pods_inner = Arc::clone(&tracked_pods_clone);
+
+                async move {
+                    match obj_res {
+                        Ok(pod) => {
+                            let is_allowed = tracked_pods_inner.lock().is_ok_and(|tracked| {
+                                PodInfo::should_allow_event(&pod, &config_inner, &tracked)
+                            });
+
+                            if is_allowed {
+                                Some(Ok(pod))
                             } else {
                                 None
-                            };
-                            evict(&key, uid, &tracked_pods, &router, config.pd_mode).await;
+                            }
                         }
+                        Err(e) => Some(Err(e)),
                     }
                 }
-            }
-        }
-    });
+            });
 
-    Ok(handle)
+            // Clone again for the next closure
+            let tracked_pods_clone2 = Arc::clone(&tracked_pods);
+            let router_clone = Arc::clone(&router);
+            let config_clone2 = Arc::clone(&config_arc);
+
+            match filtered_stream
+                .try_for_each(move |pod| {
+                    let tracked_pods_inner = Arc::clone(&tracked_pods_clone2);
+                    let router_inner = Arc::clone(&router_clone);
+                    let config_inner = Arc::clone(&config_clone2);
+
+                    async move {
+                        let pod_info = PodInfo::from_pod(&pod, Some(&config_inner));
+
+                        if let Some(pod_info) = pod_info {
+                            let should_include = PodInfo::should_include(&pod, &config_inner);
+                            if pod.metadata.deletion_timestamp.is_some() {
+                                handle_pod_deletion(
+                                    &pod_info,
+                                    tracked_pods_inner,
+                                    router_inner,
+                                    config_inner.pd_mode,
+                                )
+                                .await;
+                            } else {
+                                handle_pod_event(
+                                    &pod_info,
+                                    tracked_pods_inner,
+                                    router_inner,
+                                    port,
+                                    config_inner.pd_mode,
+                                    should_include,
+                                )
+                                .await;
+                            }
+                        }
+                        Ok(())
+                    }
+                })
+                .await
+            {
+                Ok(_) => {
+                    // Reset retry delay on success
+                    retry_delay = Duration::from_secs(1);
+                }
+                Err(err) => {
+                    error!("Error in Kubernetes watcher: {}", err);
+                    warn!(
+                        "Retrying in {} seconds with exponential backoff",
+                        retry_delay.as_secs()
+                    );
+                    time::sleep(retry_delay).await;
+
+                    // Exponential backoff with jitter
+                    retry_delay = std::cmp::min(retry_delay * 2, MAX_RETRY_DELAY);
+                }
+            }
+
+            // If the watcher exits for some reason, wait a bit before restarting
+            warn!(
+                "Kubernetes watcher exited, restarting in {} seconds",
+                config_arc.check_interval.as_secs()
+            );
+            time::sleep(config_arc.check_interval).await;
+        }
+    })
 }
 
 async fn handle_pod_event(
@@ -631,7 +434,7 @@ async fn handle_pod_event(
     port: u16,
     pd_mode: bool,
     should_include: bool,
-) -> bool {
+) {
     let worker_url = pod_info.worker_url(port);
 
     // If pod is healthy and matches the selector, try to add it (with atomic check-and-insert)
@@ -642,7 +445,7 @@ async fn handle_pod_event(
                 Ok(tracker) => tracker,
                 Err(e) => {
                     error!("Failed to acquire tracked_pods lock: {}", e);
-                    return false;
+                    return;
                 }
             };
 
@@ -728,16 +531,13 @@ async fn handle_pod_event(
                     if let Ok(mut tracker) = tracked_pods.lock() {
                         tracker.remove(&pod_info.pod_key());
                     }
-                    return false;
                 }
             }
         }
-        true
     } else {
         // Pod is either unhealthy (e.g. Ready=False) or no longer matches selector.
         // If it was previously tracked, remove it from the router and tracking set.
-        evict(&pod_info.pod_key(), None, &tracked_pods, &router, pd_mode).await;
-        false
+        remove_tracked_pod(pod_info, tracked_pods, router, pd_mode, "ineligible").await;
     }
 }
 
@@ -747,37 +547,44 @@ async fn handle_pod_deletion(
     router: Arc<dyn RouterTrait>,
     pd_mode: bool,
 ) {
-    evict(
-        &pod_info.pod_key(),
-        pod_info.uid.as_deref(),
-        &tracked_pods,
-        &router,
-        pd_mode,
-    )
-    .await;
+    remove_tracked_pod(pod_info, tracked_pods, router, pd_mode, "deletion").await;
 }
 
-async fn evict(
-    key: &str,
-    deleted_uid: Option<&str>,
-    tracked: &Mutex<HashMap<String, TrackedPod>>,
-    router: &Arc<dyn RouterTrait>,
+async fn remove_tracked_pod(
+    pod_info: &PodInfo,
+    tracked_pods: Arc<Mutex<HashMap<String, TrackedPod>>>,
+    router: Arc<dyn RouterTrait>,
     pd_mode: bool,
+    reason: &str,
 ) {
     let registered = {
-        let Ok(mut map) = tracked.lock() else {
-            error!("Could not lock tracked Pods while evicting {key}");
-            return;
+        let mut tracked = match tracked_pods.lock() {
+            Ok(tracked) => tracked,
+            Err(e) => {
+                error!(
+                    "Failed to acquire tracked_pods lock during {}: {}",
+                    reason, e
+                );
+                return;
+            }
         };
-        if deleted_uid.is_some_and(|uid| map.get(key).and_then(|p| p.uid.as_deref()) != Some(uid)) {
-            return;
-        }
-        map.remove(key)
+        tracked.remove(&pod_info.pod_key())
     };
+
     if let Some(registered) = registered {
-        info!(key, url=%registered.worker_url, "Removing discovered worker");
-        remove_worker_from_router(&registered.worker_url, registered.pod_type, router, pd_mode)
-            .await;
+        // Use the URL from registration, not recomputed from current pod IP, so that a
+        // pod whose IP changed between registration and eviction is still removed correctly.
+        let url = &registered.worker_url;
+        info!(
+            "Removing pod ({}): {} | type: {:?} | url: {}",
+            reason, pod_info.name, registered.pod_type, url
+        );
+        remove_worker_from_router(url, registered.pod_type, &router, pd_mode).await;
+    } else {
+        debug!(
+            "Pod {} event for untracked/already removed pod: {} (type: {:?})",
+            reason, pod_info.name, pod_info.pod_type
+        );
     }
 }
 
@@ -816,6 +623,10 @@ async fn remove_worker_from_router(
         router.remove_worker(url);
     }
 }
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod watch_tests;
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -931,7 +742,6 @@ mod tests {
                     .kv_aware_session_affinity_ttl_secs
                     .map(std::time::Duration::from_secs),
             )),
-            discovery: None,
             router_manager: None, // Test doesn't need router manager
             response_storage: Arc::new(crate::data_connector::MemoryResponseStorage::new()),
             api_key_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -963,150 +773,6 @@ mod tests {
             decode_selector,
             bootstrap_port_annotation: "vllm.ai/bootstrap-port".to_string(),
         }
-    }
-
-    #[test]
-    fn discovery_relist_is_atomic_and_delayed_delete_preserves_replacement() {
-        let config = create_pd_config();
-        let handle = DiscoveryHandle::default();
-        let mut old = create_pd_k8s_pod("replica", "10.0.0.1", "prefill", None);
-        old.metadata.uid = Some("old".into());
-        let mut new = old.clone();
-        new.metadata.uid = Some("new".into());
-        new.metadata
-            .annotations
-            .as_mut()
-            .unwrap()
-            .insert("model_id".into(), "acme/chat".into());
-        new.metadata
-            .labels
-            .as_mut()
-            .unwrap()
-            .insert("model_id".into(), "legacy".into());
-        new.status = None;
-        let apply = |event| handle.project(&event, &config);
-        apply(Event::Init);
-        apply(Event::InitApply(old.clone()));
-        assert!(handle.snapshot().pods.is_empty());
-        apply(Event::InitDone);
-        let initial = handle.snapshot();
-        assert!(initial.synced);
-        apply(Event::Init);
-        apply(Event::InitApply(new.clone()));
-        assert!(!handle.snapshot().synced);
-        assert_eq!(handle.snapshot().pods["/replica"].uid, "old");
-        apply(Event::InitDone);
-        apply(Event::Delete(old));
-        let replaced = handle.snapshot();
-        assert_eq!(replaced.pods["/replica"].uid, "new");
-        assert_eq!(
-            replaced.pods["/replica"].model.as_deref(),
-            Some("acme/chat")
-        );
-        assert_eq!(replaced.pods["/replica"].lifecycle, Lifecycle::Pending);
-        assert!(replaced.revision > initial.revision);
-        assert_eq!(handle.snapshot().observed_at, replaced.observed_at);
-        new.metadata
-            .labels
-            .as_mut()
-            .unwrap()
-            .insert("component".into(), "decode".into());
-        apply(Event::Apply(new.clone()));
-        let changed = handle.snapshot();
-        assert_eq!(changed.pods["/replica"].role, Role::Decode);
-        assert_ne!(
-            changed.pods["/replica"].incarnation,
-            replaced.pods["/replica"].incarnation
-        );
-        new.metadata.labels = None;
-        apply(Event::Apply(new));
-        assert!(handle.snapshot().pods.is_empty());
-        handle.invalidate();
-        assert!(!handle.snapshot().synced);
-    }
-
-    #[test]
-    fn discovery_fences_same_ip_replacement_restart_and_missing_rank() {
-        use crate::routers::http::pd_types::PdEndpoint;
-        use crate::scaling::{
-            contract::{ByRole, Clock, SystemClock},
-            membership::{reconcile, PdView, RoutingMember},
-        };
-        use k8s_openapi::api::core::v1::ContainerStatus;
-        use std::num::NonZeroU32;
-        let config = create_pd_config();
-        let handle = DiscoveryHandle::default();
-        let mut pod = create_pd_k8s_pod("p", "10.0.0.1", "prefill", None);
-        let clock = SystemClock::default();
-        pod.status.as_mut().unwrap().container_statuses = Some(vec![ContainerStatus {
-            name: "engine".into(),
-            ..Default::default()
-        }]);
-        let observe = || {
-            reconcile(
-                PdView {
-                    members: vec![RoutingMember {
-                        endpoint: PdEndpoint {
-                            http_url: "http://10.0.0.1:8080".into(),
-                            dp_rank: Some(0),
-                        },
-                        role: Role::Prefill,
-                        width: 2,
-                        lifecycle: Lifecycle::Routable,
-                        incarnation: "registry/p".into(),
-                    }],
-                    ..Default::default()
-                },
-                Some(&handle),
-                "m",
-                &ByRole {
-                    prefill: NonZeroU32::MIN,
-                    decode: NonZeroU32::MIN,
-                },
-                &clock,
-            )
-        };
-        let unsynced = observe();
-        assert!(unsynced.pod_source.configured && !unsynced.pod_source.synced);
-        assert!(unsynced.units.is_empty());
-        handle.project(&Event::Init, &config);
-        handle.project(&Event::InitApply(pod.clone()), &config);
-        handle.registered("/p", true);
-        handle.project(&Event::InitDone, &config);
-        let original = observe();
-        let stamp = original.pod_source.observed_at_ms.unwrap();
-        assert_eq!(
-            Some(stamp),
-            clock.monotonic_ms_at(handle.snapshot().observed_at.unwrap())
-        );
-        assert_eq!(observe().pod_source.observed_at_ms, Some(stamp));
-        assert_eq!(original.units[0].engines[0].lifecycle, Lifecycle::Routable);
-        assert_eq!(original.units[0].engines[1].lifecycle, Lifecycle::Missing);
-        assert!(original.same_basis(&observe()));
-        pod.status
-            .as_mut()
-            .unwrap()
-            .container_statuses
-            .as_mut()
-            .unwrap()[0]
-            .restart_count = 1;
-        handle.project(&Event::Apply(pod.clone()), &config);
-        let restart = observe();
-        assert!(!original.same_basis(&restart));
-        assert!(restart.targets[0].2.incarnation.ends_with("/engine=1"));
-        pod.metadata.uid = Some("replacement".into());
-        handle.project(&Event::Apply(pod.clone()), &config);
-        assert_eq!(observe().units[0].engines[0].lifecycle, Lifecycle::Starting);
-        handle.registered("/p", false);
-        assert_eq!(observe().units[0].engines[0].lifecycle, Lifecycle::Routable);
-        handle.project(&Event::Delete(pod), &config);
-        let retired = observe();
-        assert!(retired.units.is_empty());
-        assert!(!retired.pod_source.synced);
-        assert_eq!(
-            retired.physical_keys().collect::<Vec<_>>(),
-            ["http://10.0.0.1:8080"]
-        );
     }
 
     #[test]

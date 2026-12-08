@@ -509,10 +509,7 @@ pub async fn concurrency_limit_middleware(
     request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    use crate::scaling::{
-        contract::{Attribution, Outcome},
-        ingress,
-    };
+    use crate::observe::{self, QueueRejection};
     // Static counter for embeddings queue size
     static EMBEDDINGS_QUEUE_SIZE: AtomicU64 = AtomicU64::new(0);
 
@@ -552,10 +549,7 @@ pub async fn concurrency_limit_middleware(
                     }
 
                     // Wait for token from queue processor
-                    let wait = ingress::enqueued();
-                    let permit = permit_rx.await;
-                    drop(wait);
-                    match permit {
+                    match observe::queued(permit_rx).await {
                         Ok(Ok(())) => {
                             debug!("Acquired token from queue");
                             // Dequeue for embeddings
@@ -573,11 +567,7 @@ pub async fn concurrency_limit_middleware(
                             response
                         }
                         Ok(Err(status)) => {
-                            ingress::record_failure(if status == StatusCode::REQUEST_TIMEOUT {
-                                Outcome::Timeout
-                            } else {
-                                Outcome::OtherFailure
-                            });
+                            observe::queue_rejected(QueueRejection::Status(status));
                             warn!("Queue returned error status: {}", status);
                             // Dequeue for embeddings on error
                             if is_embeddings {
@@ -600,18 +590,13 @@ pub async fn concurrency_limit_middleware(
                     }
                 }
                 Err(error) => {
-                    ingress::record_failure(match error {
-                        mpsc::error::TrySendError::Full(_) => {
-                            Outcome::CapacityRejected(Attribution::Unattributed)
-                        }
-                        mpsc::error::TrySendError::Closed(_) => Outcome::OtherFailure,
-                    });
-                    warn!("Request queue unavailable, returning 429");
+                    observe::queue_rejected(&error);
+                    warn!("Request queue is full, returning 429");
                     too_many_requests(&token_bucket).await
                 }
             }
         } else {
-            ingress::record_failure(Outcome::CapacityRejected(Attribution::Unattributed));
+            observe::queue_rejected(QueueRejection::Disabled);
             warn!("No tokens available and queuing is disabled, returning 429");
             too_many_requests(&token_bucket).await
         }

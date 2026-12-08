@@ -1,8 +1,7 @@
 //! Measurements extracted from existing request fields and complete upstream SSE events.
 
 use super::{contract::Outcome, ingress::RequestHandle};
-use bytes::Bytes;
-use futures_util::{Stream, StreamExt};
+use crate::routers::http::sse::FrameScanner;
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,20 +186,18 @@ impl FrameEvent {
 
 /// Frame the observation copy with the same CR/LF rules as the existing SSE
 /// rewriter. Reaching the bound loses visibility without buffering the relay.
-pub(crate) struct DecodeFrameTap<F> {
-    pub(crate) handle: RequestHandle,
-    frame_end: F,
+pub(crate) struct DecodeFrameTap {
+    scanner: FrameScanner,
     frame: Vec<u8>,
     first: bool,
     stopped: bool,
     echo: bool,
 }
 
-impl<F: FnMut(&[u8]) -> Option<usize>> DecodeFrameTap<F> {
-    pub(crate) fn new(handle: RequestHandle, echo: bool, frame_end: F) -> Self {
+impl DecodeFrameTap {
+    pub(crate) fn new(echo: bool) -> Self {
         Self {
-            handle,
-            frame_end,
+            scanner: FrameScanner::default(),
             frame: Vec::new(),
             first: true,
             stopped: false,
@@ -213,7 +210,7 @@ impl<F: FnMut(&[u8]) -> Option<usize>> DecodeFrameTap<F> {
         while !self.stopped && !bytes.is_empty() {
             let budget = MAX_FRAME_BYTES - self.frame.len();
             let available = &bytes[..bytes.len().min(budget + 1)];
-            let end = (self.frame_end)(available);
+            let end = self.scanner.frame_end(available);
             let used = end.unwrap_or(available.len());
             if used > budget {
                 self.stopped = true;
@@ -240,19 +237,6 @@ impl<F: FnMut(&[u8]) -> Option<usize>> DecodeFrameTap<F> {
                 self.frame.clear();
             }
         }
-    }
-
-    pub(crate) fn attach<S, E>(mut self, stream: S) -> impl Stream<Item = Result<Bytes, E>>
-    where
-        S: Stream<Item = Result<Bytes, E>>,
-    {
-        let handle = self.handle.clone();
-        stream.inspect(move |item| {
-            if let Ok(bytes) = item {
-                let at = handle.now_ms();
-                self.observe(bytes, |event| event.record(&handle, at));
-            }
-        })
     }
 }
 

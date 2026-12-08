@@ -4,6 +4,17 @@ pub(super) fn fresh(stamp: u64, end: u64, max_age: u64) -> bool {
     stamp <= end && end < stamp.saturating_add(max_age)
 }
 
+pub(crate) fn ingress_fresh(view: &Snapshot, now: u64, max_age: u64) -> bool {
+    let ingress = &view.ingress;
+    view.ingress_observed_at_ms
+        .is_some_and(|at| view.start_ms < at && at <= view.end_ms)
+        && fresh(view.start_ms, now, max_age)
+        && ingress
+            .live_start
+            .checked_add(ingress.arrivals)
+            .is_some_and(|live| live >= ingress.outcomes.total())
+}
+
 impl Snapshot {
     pub(crate) fn membership_stamp(&self, policy: &ScopePolicy, now: u64) -> Option<u64> {
         let valid = |at| at <= self.end_ms && fresh(at, now, policy.observations.max_source_age_ms);
@@ -170,7 +181,13 @@ impl<'a> Pool<'a> {
             Role::Prefill => {
                 ingress.prefill_offers.requests() > 0 || ingress.outcomes.capacity_prefill > 0
             }
-            Role::Decode => ingress.outcomes.capacity_decode > 0,
+            Role::Decode => {
+                ingress.outcomes.capacity_decode > 0
+                    || view
+                        .reservations
+                        .iter()
+                        .any(|r| r.role == role && r.load.pending_decode_requests > 0)
+            }
         };
         attributed
             || (self.positive_activity
@@ -184,33 +201,45 @@ pub(crate) fn idle(view: &Snapshot, pools: &ByRole<Pool<'_>>) -> bool {
         && ingress.arrivals == 0
         && ingress.outcomes.total() == 0
         && ingress.queued_now == 0
+        && ingress.overdue_first_output_now == 0
+        && ingress.overdue_output_gap_now == 0
         && ingress.stage_reservations_now == ByRole::default()
+        && attributed_reservations(view) == ByRole::default()
         && pools.prefill.idle(Role::Prefill)
         && pools.decode.idle(Role::Decode)
 }
 
-pub(super) fn can_drain(view: &Snapshot, pools: &ByRole<Pool<'_>>) -> bool {
+fn attributed_reservations(view: &Snapshot) -> ByRole<u64> {
+    let mut attributed = ByRole::<u64>::default();
+    for row in &view.reservations {
+        match row.role {
+            Role::Prefill => attributed.prefill += row.load.prefill_requests as u64,
+            Role::Decode => {
+                attributed.decode += row.load.pending_decode_requests as u64
+                    + row.load.active_decode_requests as u64;
+            }
+        }
+    }
+    attributed
+}
+
+pub(super) fn can_drain(view: &Snapshot, role: Role, pool: &Pool<'_>) -> bool {
     let ingress = &view.ingress;
-    let active_decode: u64 = view
-        .reservations
-        .iter()
-        .map(|r| r.load.active_decode_requests as u64)
-        .sum();
+    // A drain can finish work assigned to an endpoint, including a pending handoff.
+    let attributed = attributed_reservations(view);
     !view.unattributed_capacity_pressure
         && ingress.queued_now == 0
-        && ingress.overdue_first_output_now == 0
-        && ingress.overdue_output_gap_now == 0
-        && ingress.outcomes.capacity_prefill == 0
-        && ingress.outcomes.capacity_decode == 0
         && ingress.outcomes.capacity_unattributed == 0
-        && ingress.stage_reservations_now.prefill == 0
-        && ingress.stage_reservations_now.decode <= active_decode
-        && view
-            .reservations
-            .iter()
-            .all(|r| r.load.pending_decode_requests == 0 && r.load.prefill_requests == 0)
-        && [Role::Prefill, Role::Decode].into_iter().all(|r| {
-            let p = pools.get(r);
-            p.inventory == p.routable && p.clear_queues()
-        })
+        && ingress.stage_reservations_now.prefill <= attributed.prefill
+        && ingress.stage_reservations_now.decode <= attributed.decode
+        && pool.inventory == pool.routable
+        && pool.clear_queues()
+        && match role {
+            Role::Prefill => {
+                ingress.overdue_first_output_now == 0 && ingress.outcomes.capacity_prefill == 0
+            }
+            Role::Decode => {
+                ingress.overdue_output_gap_now == 0 && ingress.outcomes.capacity_decode == 0
+            }
+        }
 }

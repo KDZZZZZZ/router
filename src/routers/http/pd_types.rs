@@ -1,4 +1,5 @@
-use crate::core::Worker;
+use crate::config::KvConnector;
+use crate::core::{CircuitState, Worker, WorkerId, WorkerType};
 use crate::policies::{
     AffinityKey, AffinityRecord, PdWorkPrices, PrefillWorkEstimate, RequestHeaders,
     ValidatedWorkPrices,
@@ -46,7 +47,7 @@ pub fn error_chain(err: &dyn std::error::Error) -> String {
     chain.join(" caused by: ")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PdEndpoint {
     pub http_url: String,
     pub dp_rank: Option<usize>,
@@ -62,12 +63,12 @@ impl PdEndpoint {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum Stage {
+pub(crate) enum Stage {
     Prefill,
     Decode,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PdLoadSample {
     pub prefill_requests: usize,
     pub active_prefill_tokens: u64,
@@ -164,7 +165,37 @@ impl PdLoadSample {
     }
 }
 
-pub(super) type Loads = HashMap<(Stage, PdEndpoint), PdLoadSample>;
+pub(crate) type Loads = HashMap<(Stage, PdEndpoint), PdLoadSample>;
+
+/// A read-only cut of the inputs to P/D routing. Unequal revisions mean the
+/// worker inventory changed while this cut was being assembled.
+#[derive(Debug)]
+pub(crate) struct PdRoutingSnapshot<'a> {
+    pub workers: Vec<PdWorkerSnapshot>,
+    pub registry_revision: (u64, u64),
+    pub zmq: Option<PdZmqSnapshot>,
+    pub reservations: Loads,
+    pub configured_pairs: Option<&'a HashMap<String, HashSet<String>>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct PdWorkerSnapshot {
+    pub id: WorkerId,
+    pub worker_type: WorkerType,
+    pub endpoint: PdEndpoint,
+    pub model: String,
+    pub width: usize,
+    pub healthy: bool,
+    pub circuit: CircuitState,
+}
+
+#[derive(Debug)]
+pub(crate) struct PdZmqSnapshot {
+    pub prefill: Vec<(String, String, Option<usize>)>,
+    pub decode: Vec<(String, String, Option<usize>)>,
+    pub connector: KvConnector,
+    pub configured_width: usize,
+}
 
 /// Backend-effective tokens prepared outside the admission transaction.
 #[derive(Debug, Clone)]

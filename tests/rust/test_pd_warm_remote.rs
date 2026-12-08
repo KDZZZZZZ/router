@@ -320,52 +320,6 @@ fn next_prompt() -> Vec<u32> {
     vec![1, 2, 3, 42, 43, 44, 45, 99]
 }
 #[tokio::test]
-async fn program_turns_dispatch_both_stages_only_to_the_requested_model() {
-    use vllm_router_rs::core::{BasicWorker, WorkerType};
-
-    let (pa, da, pb, db) = tokio::join!(
-        engine(true, false, false),
-        engine(false, false, false),
-        engine(true, false, false),
-        engine(false, false, false)
-    );
-    let r = router(&pa, &da).await;
-    for (model, prefill, decode) in [("org/a", &pa, &da), ("org/b", &pb, &db)] {
-        for (backend, role) in [
-            (
-                prefill,
-                WorkerType::Prefill {
-                    bootstrap_port: None,
-                },
-            ),
-            (decode, WorkerType::Decode),
-        ] {
-            let worker = BasicWorker::new(backend.url.clone(), role)
-                .with_labels([("model_id".into(), model.into())].into());
-            r.worker_registry().register(Arc::new(worker));
-        }
-    }
-    for (model, prefill, decode) in [("org/a", &pa, &da), ("org/b", &pb, &db)] {
-        for turn in [vec![1, 2, 3], vec![1, 2, 3, 42, 43, 44, 5]] {
-            let mut body = completion_body("shared-program-id", &turn, true, false);
-            body["model"] = json!(model);
-            let (status, _, bytes) = send_completion(&r, None, body).await;
-            assert_eq!(
-                status,
-                StatusCode::OK,
-                "{}",
-                String::from_utf8_lossy(&bytes)
-            );
-        }
-        for backend in [prefill, decode] {
-            let calls = backend.state.calls.lock().unwrap();
-            assert_eq!(calls.len(), 2);
-            assert!(calls.iter().all(|request| request["model"] == model));
-        }
-    }
-}
-
-#[tokio::test]
 async fn exact_two_turns_take_engine_metadata_once_and_reject_rewrite() {
     let p = engine(true, false, false).await;
     let d = engine(false, false, false).await;

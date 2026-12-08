@@ -1,7 +1,11 @@
 #![cfg(all(feature = "cpu", feature = "ready"))]
 
 //! Observe the real P/D transports with in-process workers and a logical clock.
+#[path = "scaling_pipeline/collection.rs"]
+mod collection;
 mod common;
+#[path = "scaling_pipeline/routing.rs"]
+mod routing;
 
 use std::{sync::Arc, time::Duration};
 
@@ -458,15 +462,22 @@ async fn igw_scope_reports_real_dispatch_and_rejects_an_inflight_membership_chan
         ctx.clone(),
         &ctx.router_config,
     );
-    let absent = send(&disabled, admin(Method::GET, SCOPE), true).await;
-    assert_eq!(absent.status(), StatusCode::NOT_FOUND);
-    for app in [&app, &disabled] {
-        for path in ["/scaling/v1/scopes", "/scaling/v1/scopes/chat/feedback"] {
-            assert_eq!(
-                send(app, admin(Method::PUT, path), true).await.status(),
-                StatusCode::NOT_FOUND
-            );
-        }
+    // The disabled application forwards even admin-looking paths to its ordinary router.
+    let forwarded = send(&disabled, admin(Method::GET, SCOPE), true).await;
+    assert_ne!(
+        forwarded
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|h| h.to_str().ok()),
+        Some("no-store")
+    );
+    let scopes = json_body(send(&app, admin(Method::GET, "/scaling/v1/scopes"), true).await).await;
+    assert_eq!(scopes["scopes"][0]["snapshot_key"]["scope"], "chat");
+    for path in ["/scaling/v1/scopes", "/scaling/v1/scopes/chat/feedback"] {
+        assert_eq!(
+            send(&app, admin(Method::PUT, path), true).await.status(),
+            StatusCode::NOT_FOUND
+        );
     }
     assert_eq!(
         send(&app, admin(Method::GET, "/scaling/v1/scopes/unknown"), true)
@@ -558,10 +569,10 @@ async fn parsed_pool_attribution_early_rejections_and_overlapping_physical_worke
         to_bytes(response.into_body(), 4096).await.unwrap();
     }
     runtime.refresh("chat").await.unwrap();
-    for (id, route) in [("chat", "/v1/responses"), ("code", "/v1/completions")] {
+    for (id, _) in bindings {
         let window = runtime.evaluation(id).unwrap();
-        assert_eq!(window.snapshot.ingress.arrivals, 1);
-        assert_eq!(window.snapshot.routes[route].outcomes.other_failure, 1);
+        assert_eq!(window.snapshot.ingress.arrivals, 0);
+        assert!(window.snapshot.unattributed_capacity_pressure);
         assert!(window.snapshot.membership_observed_at_ms.is_some());
     }
     state
@@ -571,15 +582,13 @@ async fn parsed_pool_attribution_early_rejections_and_overlapping_physical_worke
             "http://127.0.0.1:1".into(),
             WorkerType::Decode,
         )));
-    assert!(state.start_scaling(scope_config(&bindings)).is_err());
+    assert!(state
+        .start_scaling(scope_config(&bindings))
+        .unwrap()
+        .is_some());
     runtime.refresh("chat").await.unwrap();
     for (id, _) in bindings {
-        assert!(runtime
-            .evaluation(id)
-            .unwrap()
-            .snapshot
-            .membership_observed_at_ms
-            .is_none());
+        assert!(!runtime.evaluation(id).unwrap().snapshot.exclusive);
     }
     let config = RouterConfig {
         max_concurrent_requests: 0,
