@@ -17,7 +17,11 @@ use crate::{
         router_manager::{RouterId, RouterManager},
         RouterFactory, RouterTrait,
     },
-    service_discovery::{start_service_discovery, ServiceDiscoveryConfig},
+    scaling::{self, contract::ScalingConfig, ScalingRuntime},
+    service_discovery::{
+        start_service_discovery, start_service_discovery_with_ledger, ServiceDiscoveryConfig,
+        TrackedPodLedger,
+    },
 };
 use axum::{
     extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
@@ -135,6 +139,17 @@ pub struct AppState {
     pub context: Arc<AppContext>,
     pub concurrency_queue_tx: Option<tokio::sync::mpsc::Sender<QueuedRequest>>,
     pub router_manager: Option<Arc<RouterManager>>,
+}
+
+impl AppState {
+    /// Programmatic equivalent of the startup config file, also used by
+    /// embedders and tests with independent application lifetimes.
+    pub fn start_scaling(
+        &self,
+        config: ScalingConfig,
+    ) -> Result<Option<Arc<ScalingRuntime>>, String> {
+        ScalingRuntime::start(config, self, None)
+    }
 }
 
 // Fallback handler for unmatched routes
@@ -490,7 +505,7 @@ struct UrlQuery {
 }
 
 #[allow(clippy::result_large_err)]
-async fn authorize_request(
+pub(crate) async fn authorize_request(
     state: &Arc<AppState>,
     headers: &http::HeaderMap,
 ) -> Result<(), Response> {
@@ -889,8 +904,42 @@ pub fn build_app_with_wasm_middleware(
     enable_request_tracing: bool,
     wasm_runtime: Option<Arc<crate::wasm_middleware::WasmMiddlewareRuntime>>,
 ) -> Router {
+    build_app_with_options(
+        app_state,
+        max_payload_size,
+        request_id_headers,
+        cors_allowed_origins,
+        enable_transparent_proxy,
+        AppMiddleware {
+            enable_request_tracing,
+            wasm_runtime,
+            scaling: None,
+        },
+    )
+}
+
+#[derive(Default)]
+pub struct AppMiddleware {
+    pub enable_request_tracing: bool,
+    pub wasm_runtime: Option<Arc<crate::wasm_middleware::WasmMiddlewareRuntime>>,
+    pub scaling: Option<Arc<ScalingRuntime>>,
+}
+
+pub fn build_app_with_options(
+    app_state: Arc<AppState>,
+    max_payload_size: usize,
+    request_id_headers: Vec<String>,
+    cors_allowed_origins: Vec<String>,
+    enable_transparent_proxy: bool,
+    options: AppMiddleware,
+) -> Router {
+    let AppMiddleware {
+        enable_request_tracing,
+        wasm_runtime,
+        scaling,
+    } = options;
     // Layer order on the request path (outer → inner):
-    //   concurrency_limit → optional WASM OnRequest → handler
+    //   optional scaling ingress → concurrency_limit → optional WASM OnRequest → handler
     let mut protected_routes = Router::new()
         .route("/generate", post(generate))
         .route("/inference/v1/generate", post(inference_generate))
@@ -928,7 +977,7 @@ pub fn build_app_with_wasm_middleware(
         ));
     }
 
-    let protected_routes = protected_routes.route_layer(axum::middleware::from_fn_with_state(
+    protected_routes = protected_routes.route_layer(axum::middleware::from_fn_with_state(
         app_state.clone(),
         middleware::concurrency_limit_middleware,
     ));
@@ -942,7 +991,7 @@ pub fn build_app_with_wasm_middleware(
         .route("/get_model_info", get(get_model_info))
         .route("/get_server_info", get(get_server_info));
 
-    let admin_routes = Router::new()
+    let mut admin_routes = Router::new()
         .route("/add_worker", post(add_worker))
         .route("/remove_worker", post(remove_worker))
         .route("/list_workers", get(list_workers))
@@ -950,6 +999,14 @@ pub fn build_app_with_wasm_middleware(
         .route("/get_loads", get(get_loads))
         .route("/scheduling/diagnostics", get(scheduling_diagnostics))
         .route("/finish_session", post(finish_session));
+
+    if let Some(scaling) = scaling {
+        protected_routes = protected_routes.route_layer(axum::middleware::from_fn_with_state(
+            scaling.clone(),
+            scaling::observe::middleware,
+        ));
+        admin_routes = admin_routes.nest("/scaling/v1/scopes", scaling::publish::routes(scaling));
+    }
 
     // Worker management routes
     let worker_routes = Router::new()
@@ -991,6 +1048,14 @@ pub fn build_app_with_wasm_middleware(
 }
 
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let scaling_config: Option<ScalingConfig> = std::env::var_os("VLLM_ROUTER_SCALING_CONFIG")
+        .map(|path| -> Result<_, Box<dyn std::error::Error>> {
+            let file = std::fs::File::open(path)?;
+            let cfg: ScalingConfig = serde_json::from_reader(std::io::BufReader::new(file))?;
+            cfg.validate()?;
+            Ok(cfg)
+        })
+        .transpose()?;
     println!("DEBUG: Server startup function called");
 
     // Only initialize logging if not already done (for Python bindings support)
@@ -1181,12 +1246,30 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         concurrency_queue_tx: limiter.queue_tx.clone(),
         router_manager,
     });
-    let router_arc = Arc::clone(&app_state.router);
+    let ledger = config
+        .service_discovery_config
+        .as_ref()
+        .filter(|sd| sd.enabled && sd.pd_mode && scaling_config.as_ref().is_some_and(|s| s.enabled))
+        .map(|sd| (sd.clone(), TrackedPodLedger::default()));
+    let scaling = scaling_config
+        .map(|s| ScalingRuntime::start(s, &app_state, ledger.clone()))
+        .transpose()?
+        .flatten();
 
-    // Start the service discovery if enabled
-    if let Some(service_discovery_config) = config.service_discovery_config {
-        if service_discovery_config.enabled {
-            match start_service_discovery(service_discovery_config, router_arc).await {
+    if let Some(sd_config) = config.service_discovery_config {
+        if sd_config.enabled {
+            let started = match ledger {
+                Some((_, ledger)) => {
+                    start_service_discovery_with_ledger(
+                        sd_config,
+                        Arc::clone(&app_state.router),
+                        Some(ledger),
+                    )
+                    .await
+                }
+                None => start_service_discovery(sd_config, Arc::clone(&app_state.router)).await,
+            };
+            match started {
                 Ok(handle) => {
                     info!("Service discovery started");
                     // Spawn a task to handle the service discovery thread
@@ -1270,14 +1353,17 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         None
     };
 
-    let app = build_app_with_wasm_middleware(
+    let app = build_app_with_options(
         app_state,
         config.max_payload_size,
         request_id_headers,
         config.router_config.cors_allowed_origins.clone(),
         enable_transparent_proxy,
-        crate::otel_trace::is_otel_enabled(),
-        wasm_runtime,
+        AppMiddleware {
+            enable_request_tracing: crate::otel_trace::is_otel_enabled(),
+            wasm_runtime,
+            scaling,
+        },
     );
 
     let addr = format!("{}:{}", config.host, config.port);

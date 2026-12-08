@@ -253,6 +253,10 @@ name = "routing_edge_cases_test"
 path = "tests/rust/routing_edge_cases_test.rs"
 
 [[test]]
+name = "scaling_pipeline"
+path = "tests/rust/scaling_pipeline.rs"
+
+[[test]]
 name = "streaming_tests"
 path = "tests/rust/streaming_tests.rs"
 

@@ -62,13 +62,23 @@ pub enum PodType {
 /// Retains the *registration-time* URL and PD role so that removal is exact
 /// even when the pod's IP or labels have changed since it was first added.
 #[derive(Debug, Clone)]
-struct TrackedPod {
+pub(crate) struct TrackedPod {
     /// The worker URL that was registered in the router (`http://<ip>:<port>`).
-    worker_url: String,
+    pub(crate) worker_url: String,
     /// The PD role at registration time.
-    pod_type: Option<PodType>,
+    pub(crate) pod_type: Option<PodType>,
     /// The Kubernetes pod UID at registration time.
-    uid: Option<String>,
+    pub(crate) uid: Option<String>,
+}
+
+/// Read-only access to the registration-time identity ledger.
+#[derive(Clone, Default)]
+pub(crate) struct TrackedPodLedger(Arc<Mutex<HashMap<String, TrackedPod>>>);
+
+impl TrackedPodLedger {
+    pub(crate) fn snapshot(&self) -> Option<HashMap<String, TrackedPod>> {
+        self.0.try_lock().ok().map(|rows| rows.clone())
+    }
 }
 
 /// Represents a Kubernetes pod's information used for worker management
@@ -227,6 +237,14 @@ pub async fn start_service_discovery(
     config: ServiceDiscoveryConfig,
     router: Arc<dyn RouterTrait>,
 ) -> Result<task::JoinHandle<()>, kube::Error> {
+    start_service_discovery_with_ledger(config, router, None).await
+}
+
+pub(crate) async fn start_service_discovery_with_ledger(
+    config: ServiceDiscoveryConfig,
+    router: Arc<dyn RouterTrait>,
+    ledger: Option<TrackedPodLedger>,
+) -> Result<task::JoinHandle<()>, kube::Error> {
     // Don't initialize anything if service discovery is disabled
     if !config.enabled {
         // Return a generic error when service discovery is disabled
@@ -243,6 +261,15 @@ pub async fn start_service_discovery(
     // Initialize Kubernetes client
     let client = Client::try_default().await?;
 
+    Ok(spawn_watcher(config, router, client, ledger))
+}
+
+fn spawn_watcher(
+    config: ServiceDiscoveryConfig,
+    router: Arc<dyn RouterTrait>,
+    client: Client,
+    ledger: Option<TrackedPodLedger>,
+) -> task::JoinHandle<()> {
     // Log the appropriate selectors based on mode
     if config.pd_mode {
         let prefill_selector = config
@@ -278,12 +305,11 @@ pub async fn start_service_discovery(
     }
 
     // Create the task that will run in the background
-    let handle = task::spawn(async move {
+    task::spawn(async move {
         // Track pods by namespace-qualified key ("namespace/name") so same-name pods in
         // different namespaces are isolated. Each entry stores the URL and PD role captured
         // at registration time, ensuring accurate rank-aware removal even after label changes.
-        let tracked_pods: Arc<Mutex<HashMap<String, TrackedPod>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let tracked_pods = ledger.map(|reader| reader.0).unwrap_or_default();
 
         // Create a watcher for pods
         let pods: Api<Pod> = if let Some(namespace) = &config.namespace {
@@ -398,9 +424,7 @@ pub async fn start_service_discovery(
             );
             time::sleep(config_arc.check_interval).await;
         }
-    });
-
-    Ok(handle)
+    })
 }
 
 async fn handle_pod_event(
@@ -599,6 +623,10 @@ async fn remove_worker_from_router(
         router.remove_worker(url);
     }
 }
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod watch_tests;
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]

@@ -1,9 +1,11 @@
 //! Explicitly gated, exact-token NIXL multi-turn orchestration.
 //! Metadata is engine-owned and single-use. Neither leases nor cost estimates grant capacity.
+use super::pd_types::Stage;
 use super::{dp_utils, pd_program_adapter::PdProgramRuntime, program_adapter::ProgramCompletion};
 use crate::config::types::PdProgramSchedulingConfig;
 use crate::core::Worker;
 use crate::metrics::RouterMetrics;
+use crate::observe;
 use crate::program_scheduling::pd_cost::{bounded_pd_duration, solve_pd_ttl, PdPath};
 use crate::program_scheduling::{ProgramDispatch, ProgramRef, ProgramScheduler, ProgramTarget};
 use crate::routers::header_utils;
@@ -550,6 +552,7 @@ async fn prefill(
     r["kv_transfer_params"] = params
         .cloned()
         .unwrap_or_else(|| json!({"do_remote_prefill":false,"do_remote_decode":true}));
+    observe::prefill_offer(|| request.get("prompt")?.as_array().map(Vec::len), request);
     let response = builder(client, p, "/v1/completions", headers)
         .json(&r)
         .send()
@@ -829,8 +832,7 @@ pub(super) async fn execute(
             attempt.finish_prefill();
             json!({"do_remote_decode":false,"do_remote_prefill":false,"pd_local_max_miss_tokens":warm_remote.config.local_execution_budget_tokens,"pd_local_max_running_requests":local_running_limit,"pd_local_max_local_prefills":warm_remote.config.max_local_requests_per_target})
         } else {
-            let permit = runtime
-                .reserve_prefill(&p.id)
+            let permit = observe::program_wait(runtime.reserve_prefill(&p.id))
                 .await
                 .map_err(|_| "P capacity timeout")?;
             if runtime.worker_registry.revision() != topology_revision
@@ -902,6 +904,7 @@ pub(super) async fn execute(
             let value = match value {
                 Ok(value) => value,
                 Err(PrefillError::Upstream(response)) => {
+                    observe::stage_status(Stage::Prefill, response.status());
                     RouterMetrics::record_pd_prefill_error(&p.base_url);
                     return Ok(TurnResult::Forward(forward_backend_response(response)));
                 }
@@ -1020,7 +1023,7 @@ pub(super) async fn execute(
             warm_remote.count("local_guard_cold_retry");
             // One remote retry while the same D reservation still covers the exact work.
             // Local rejected before output; use a fresh backend attempt and P permit.
-            let permit = match runtime.reserve_prefill(&p.id).await {
+            let permit = match observe::program_wait(runtime.reserve_prefill(&p.id)).await {
                 Ok(p) => p,
                 Err(_) => return Some(Err(error)),
             };
@@ -1050,6 +1053,7 @@ pub(super) async fn execute(
                 let value = match value {
                     Ok(value) => value,
                     Err(PrefillError::Upstream(response)) => {
+                        observe::stage_status(Stage::Prefill, response.status());
                         RouterMetrics::record_pd_prefill_error(&p.base_url);
                         return Ok(TurnResult::Forward(forward_backend_response(response)));
                     }
@@ -1152,6 +1156,7 @@ async fn gate_response(
 ) -> Result<GateOutcome, String> {
     let status = response.status();
     if !status.is_success() {
+        observe::stage_status(Stage::Decode, status);
         // Keep the upstream status, body and headers (validation errors,
         // overload with Retry-After) instead of collapsing them into a 503.
         return Ok(GateOutcome::Forward(forward_backend_response(response)));
@@ -1161,6 +1166,7 @@ async fn gate_response(
     let mut prefix = Vec::new();
     let mut offset = 0;
     if streaming {
+        let mut tap = observe::gated_decode(&headers, false);
         let mut saw_output = false;
         'read: while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|_| "Pre-output D stream failed")?;
@@ -1168,6 +1174,7 @@ async fn gate_response(
                 RouterMetrics::record_pd_body_over_limit("decode");
                 return Err("PD pre-output envelope too large".into());
             }
+            tap.stage(&chunk);
             prefix.extend_from_slice(&chunk);
             while let Some(n) = prefix[offset..].iter().position(|b| *b == b'\n') {
                 let line = &prefix[offset..offset + n];
@@ -1202,6 +1209,7 @@ async fn gate_response(
         if !saw_output {
             return Err("PD stream ended before generated output".into());
         }
+        stream = tap.accept(stream);
     } else {
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|_| "Pre-output D response failed")?;

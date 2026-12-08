@@ -8,7 +8,7 @@ use super::pd_program_adapter::{self, PdProgramRuntime};
 use super::pd_router::PdRouterBase;
 use super::pd_types::{
     error_chain, PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput, PdRequestContext,
-    StagePricing,
+    PdRoutingSnapshot, PdWorkerSnapshot, PdZmqSnapshot, Stage, StagePricing,
 };
 use super::router::{hold_request_load_until_body_done, prepare_error_status, RequestLoadGuard};
 use super::usage_merge;
@@ -17,6 +17,7 @@ use crate::backend::preprocess::{ADAPTER_FIELDS, NAMED_LORA_FIELD};
 use crate::config::KvConnector;
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerType};
 use crate::metrics::RouterMetrics;
+use crate::observe;
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::{
     kv_aware_ops, AffinityKey, LoadBalancingPolicy, PolicyRegistry, WorkerTokenInputs,
@@ -387,6 +388,7 @@ fn finalize_decode_stream(
     decode_response: reqwest::Response,
     prefill_response_json: Option<&Value>,
     path: &str,
+    request: &Value,
 ) -> Result<Response, String> {
     let status = decode_response.status();
     let is_encoded = response_is_encoded(decode_response.headers());
@@ -398,19 +400,25 @@ fn finalize_decode_stream(
         .and_then(|value| value.split(';').next())
         .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"));
     let stream = decode_response.bytes_stream();
-    let body = if status.is_success()
-        && pd_cached_tokens::is_supported_path(path)
-        && is_sse
-        && !is_encoded
-    {
-        Body::from_stream(pd_cached_tokens::rewrite_sse_stream(
-            stream,
-            pd_cached_tokens::prefill_cached_tokens(prefill_response_json),
-            prefill_response_json.and_then(usage_merge::usage_snapshot),
-        ))
-    } else {
-        Body::from_stream(stream)
-    };
+    let body = observe::decode_stream!(
+        status,
+        &headers,
+        request.get("echo") == Some(&Value::Bool(true)),
+        stream,
+        |stream| if status.is_success()
+            && pd_cached_tokens::is_supported_path(path)
+            && is_sse
+            && !is_encoded
+        {
+            Body::from_stream(pd_cached_tokens::rewrite_sse_stream(
+                stream,
+                pd_cached_tokens::prefill_cached_tokens(prefill_response_json),
+                prefill_response_json.and_then(usage_merge::usage_snapshot),
+            ))
+        } else {
+            Body::from_stream(stream)
+        }
+    );
     response_with_body(status, &headers, body)
 }
 
@@ -1468,6 +1476,7 @@ impl VllmPDRouter {
         &self,
         attempt: &PdAttempt,
         input: &DecodeCommitInput,
+        prefill_worker: &dyn Worker,
         request: &Value,
         headers: Option<&HeaderMap>,
         pin_to_provisional: bool,
@@ -1603,6 +1612,7 @@ impl VllmPDRouter {
             ));
         };
         attempt.attach_decode_worker(worker.clone());
+        observe::bind_selected(prefill_worker, worker.as_ref());
         debug!(
             version = 1,
             decode = %worker.url(),
@@ -1658,14 +1668,14 @@ impl VllmPDRouter {
                 .map(|worker| pd_program_adapter::worker_target(&worker))
                 .collect::<Vec<_>>()
         };
-        let completion = match runtime
-            .acquire(headers, &request, path, &decode_targets)
-            .await
-        {
-            Ok(Some(completion)) => completion,
-            Ok(None) => return None,
-            Err(error) => return Some(pd_program_adapter::error_response(error)),
-        };
+        let completion =
+            match observe::program_wait(runtime.acquire(headers, &request, path, &decode_targets))
+                .await
+            {
+                Ok(Some(completion)) => completion,
+                Ok(None) => return None,
+                Err(error) => return Some(pd_program_adapter::error_response(error)),
+            };
         // Transfer addresses and block IDs can only come from registered engines.
         if let Some(object) = request.as_object_mut() {
             object.remove("kv_transfer_params");
@@ -1716,6 +1726,7 @@ impl VllmPDRouter {
                             (pd_program_adapter::worker_target(worker), worker.clone())
                         })
                         .collect::<Vec<_>>();
+                    observe::bind_selected(prefill_workers[index].as_ref(), decode_worker.as_ref());
                     let started = Instant::now();
                     if let Some(result) = super::pd_warm_remote::execute(
                         runtime,
@@ -1767,7 +1778,8 @@ impl VllmPDRouter {
                 "No feasible registered P/D pair",
             ));
         };
-        let permit = match runtime.reserve_prefill(&prefill_id).await {
+        observe::bind_selected(prefill_worker.as_ref(), decode_worker.as_ref());
+        let permit = match observe::program_wait(runtime.reserve_prefill(&prefill_id)).await {
             Ok(permit) => permit,
             Err(error) => {
                 completion.finish(false);
@@ -2110,6 +2122,7 @@ impl VllmPDRouter {
         RouterMetrics::record_pd_prefill_request(prefill_http);
         RouterMetrics::record_pd_decode_request(decode_http);
         if !decode_response.status().is_success() {
+            observe::stage_status(Stage::Decode, decode_response.status());
             RouterMetrics::record_pd_decode_error(decode_http);
         }
         let is_streaming = request
@@ -2122,7 +2135,7 @@ impl VllmPDRouter {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
         if is_streaming {
-            finalize_decode_stream(decode_response, prefill_response_json, path)
+            finalize_decode_stream(decode_response, prefill_response_json, path, request)
         } else {
             let status = decode_response.status();
             let headers = decode_response.headers().clone();
@@ -2356,6 +2369,9 @@ impl VllmPDRouter {
         commit: Option<&DecodeCommitInput>,
     ) -> Result<Response, PDRouterError> {
         debug!("ENTERED process_vllm_two_stage_request method");
+        if commit.is_none() {
+            observe::bind_selected(prefill_worker.as_ref(), decode_worker.as_ref());
+        }
         let start_time = Instant::now();
         if crate::backend::is_grpc_url(prefill_worker.url()) {
             return Ok((
@@ -2533,6 +2549,7 @@ impl VllmPDRouter {
         prefill_request_builder =
             dp_utils::add_dp_rank_header(prefill_request_builder, prefill_dp_rank);
 
+        observe::prefill_offer(|| attempt.observed_prompt_tokens(), &prefill_request);
         let prefill_response = otel_http::send_client_request(
             prefill_request_builder.json(&prefill_request),
             headers,
@@ -2557,6 +2574,7 @@ impl VllmPDRouter {
         drop(prefill_permit);
         let (status, content_type, prefill_bytes) = finished_prefill?;
         if !status.is_success() {
+            observe::stage_status(Stage::Prefill, status);
             RouterMetrics::record_pd_prefill_error(&prefill_base_url);
             RouterMetrics::record_pd_request(path);
             RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
@@ -2629,7 +2647,14 @@ impl VllmPDRouter {
             // output; without EPD the two are the same value.
             let request = commit_scoring_body(client_request.as_ref(), &original_request);
             match self
-                .select_and_commit_decode(&attempt, commit, request, headers, pinned)
+                .select_and_commit_decode(
+                    &attempt,
+                    commit,
+                    prefill_worker.as_ref(),
+                    request,
+                    headers,
+                    pinned,
+                )
                 .await
             {
                 Ok(worker) => decode_worker = worker,
@@ -2784,6 +2809,9 @@ impl VllmPDRouter {
         request: &Value,
         headers: Option<&HeaderMap>,
     ) -> Response {
+        if commit.is_none() {
+            observe::bind_selected(prefill_worker.as_ref(), decode_worker.as_ref());
+        }
         let start_time = Instant::now();
         let prefill_base_url = prefill_worker.base_url().to_string();
         let prefill_dp_rank = prefill_worker.dp_rank();
@@ -2867,7 +2895,14 @@ impl VllmPDRouter {
                     Some(&prefill_response_json),
                 );
                 match self
-                    .select_and_commit_decode(attempt, input, request, headers, pinned)
+                    .select_and_commit_decode(
+                        attempt,
+                        input,
+                        prefill_worker.as_ref(),
+                        request,
+                        headers,
+                        pinned,
+                    )
                     .await
                 {
                     Ok(worker) => worker,
@@ -3127,6 +3162,7 @@ impl VllmPDRouter {
         self.start_profiling(&decode_base_url).await;
 
         let prefill_fut = async {
+            observe::prefill_offer(|| attempt.observed_prompt_tokens(), &prefill_request);
             // Hold the P admission slot until the prefill body is consumed, then
             // release it even if D is still running.
             let prefill_permit = prefill_permit;
@@ -3167,6 +3203,7 @@ impl VllmPDRouter {
                 serde_json::from_slice::<Value>(&bytes).ok()
             }
             Ok((status, content_type, bytes)) => {
+                observe::stage_status(Stage::Prefill, status);
                 attempt.finish_decode();
                 self.stop_profiling(&decode_base_url).await;
                 RouterMetrics::record_pd_prefill_error(&prefill_base_url);
@@ -3481,6 +3518,47 @@ impl VllmPDRouter {
         &self.pd_router.worker_registry
     }
 
+    /// Read native registrations, health and reservations without probing worker availability.
+    pub(crate) fn routing_snapshot(&self) -> PdRoutingSnapshot<'_> {
+        let registry = self.worker_registry();
+        let before = registry.revision();
+        let workers = registry
+            .get_all_with_ids()
+            .into_iter()
+            .map(|(id, worker)| PdWorkerSnapshot {
+                id,
+                endpoint: PdEndpoint::for_worker(worker.as_ref()),
+                worker_type: worker.worker_type(),
+                model: worker.model_id().to_owned(),
+                width: worker.dp_size().unwrap_or(1),
+                healthy: worker.is_healthy(),
+                circuit: worker.circuit_breaker().peek_state(),
+            })
+            .collect();
+        let zmq = self.use_discovery.then(|| PdZmqSnapshot {
+            prefill: self
+                .service_registry
+                .get_instance_snapshots(ServiceType::Prefill),
+            decode: self
+                .service_registry
+                .get_instance_snapshots(ServiceType::Decode),
+            connector: self.kv_connector,
+            configured_width: self.intra_node_data_parallel_size,
+        });
+        let reservations = self.pd_router.pd_load.snapshot();
+        PdRoutingSnapshot {
+            workers,
+            zmq,
+            reservations,
+            registry_revision: (before, registry.revision()),
+            configured_pairs: self
+                .pd_router
+                .kv_state
+                .as_ref()
+                .and_then(|kv| kv.configured_worker_pairs()),
+        }
+    }
+
     /// Test hook: pin token ids so gRPC P/D tests do not load a model.
     pub fn pin_test_token_ids(&self, token_ids: Vec<u32>) {
         self.grpc_frontend.pin_test_token_ids(token_ids);
@@ -3621,6 +3699,7 @@ impl RouterTrait for VllmPDRouter {
         body: &crate::protocols::spec::ChatCompletionRequest,
         _model_id: Option<&str>,
     ) -> Response {
+        observe::requested_model(|| body.model.as_deref());
         if let Some(response) = reject_full_report(
             self.pd_router.kv_state.is_some(),
             body.other.get("vllm_xargs"),
@@ -3663,6 +3742,7 @@ impl RouterTrait for VllmPDRouter {
         body: &crate::protocols::spec::CompletionRequest,
         _model_id: Option<&str>,
     ) -> Response {
+        observe::requested_model(|| body.model.as_deref());
         if let Some(response) = reject_full_report(
             self.pd_router.kv_state.is_some(),
             body.other.get("vllm_xargs"),
@@ -3821,6 +3901,7 @@ impl RouterTrait for VllmPDRouter {
         method: &Method,
         body: serde_json::Value,
     ) -> Response {
+        observe::requested_model(|| body.get("model").and_then(Value::as_str));
         if let Some(response) =
             reject_full_report(self.pd_router.kv_state.is_some(), body.get("vllm_xargs"))
         {
@@ -3986,7 +4067,7 @@ mod tests {
         logprobs: bool,
     ) -> Result<Response, String> {
         if streaming {
-            finalize_decode_stream(response, prefill, path)
+            finalize_decode_stream(response, prefill, path, &Value::Null)
         } else {
             let status = response.status();
             let headers = response.headers().clone();

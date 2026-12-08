@@ -14,7 +14,7 @@ pub mod pd_types;
 mod pd_warm_remote;
 mod program_adapter;
 pub mod router;
-mod sse;
+pub(crate) mod sse;
 mod usage_merge;
 pub mod vllm_pd_router;
 pub mod vllm_service_discovery;

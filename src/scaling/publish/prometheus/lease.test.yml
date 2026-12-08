@@ -1,0 +1,44 @@
+# promtool test rules src/scaling/publish/prometheus/lease.test.yml
+evaluation_interval: 1s
+tests:
+  - interval: 1s
+    input_series:
+      - series: 'vllm_router_scaling_recommended_units{job="router",instance="r:29000",scope="chat",model="org/m",role="decode"}'
+        values: '5 _ _ _ 8 NaN 7 7 stale'
+      - series: 'vllm_router_scaling_valid_until_timestamp_seconds{job="router",instance="r:29000",scope="chat",model="org/m",role="decode"}'
+        values: '2 _ _ _ 0 0 0 9 stale'
+      # A second instance's lease cannot authorize the selected writer.
+      - series: 'vllm_router_scaling_valid_until_timestamp_seconds{job="router",instance="other",scope="chat",model="org/m",role="decode"}'
+        values: '100+0x9'
+    promql_expr_test:
+      - expr: &query |
+          (vllm_router_scaling_recommended_units{job="router",instance="r:29000",scope="chat",role="decode"} > 0)
+          and on (job, instance, scope, model, role)
+            (vllm_router_scaling_valid_until_timestamp_seconds{job="router",instance="r:29000",scope="chat",role="decode"} > time())
+        eval_time: 1s
+        exp_samples:
+          - labels: &target 'vllm_router_scaling_recommended_units{job="router",instance="r:29000",scope="chat",model="org/m",role="decode"}'
+            value: 5
+      - expr: *query
+        eval_time: 2s # Exact exclusive deadline
+        exp_samples: []
+      - expr: *query
+        eval_time: 3s # Collector stopped
+        exp_samples: []
+      - expr: *query
+        eval_time: 4s # Shadow target
+        exp_samples: []
+      - expr: *query
+        eval_time: 5s # Blocked
+        exp_samples: []
+      - expr: *query
+        eval_time: 6s # Target written with fence still down
+        exp_samples: []
+      - expr: *query
+        eval_time: 7s
+        exp_samples:
+          - labels: *target
+            value: 7
+      - expr: *query
+        eval_time: 8s # Missing series
+        exp_samples: []

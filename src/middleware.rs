@@ -509,6 +509,7 @@ pub async fn concurrency_limit_middleware(
     request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    use crate::observe::{self, QueueRejection};
     // Static counter for embeddings queue size
     static EMBEDDINGS_QUEUE_SIZE: AtomicU64 = AtomicU64::new(0);
 
@@ -548,7 +549,7 @@ pub async fn concurrency_limit_middleware(
                     }
 
                     // Wait for token from queue processor
-                    match permit_rx.await {
+                    match observe::queued(permit_rx).await {
                         Ok(Ok(())) => {
                             debug!("Acquired token from queue");
                             // Dequeue for embeddings
@@ -566,6 +567,7 @@ pub async fn concurrency_limit_middleware(
                             response
                         }
                         Ok(Err(status)) => {
+                            observe::queue_rejected(QueueRejection::Status(status));
                             warn!("Queue returned error status: {}", status);
                             // Dequeue for embeddings on error
                             if is_embeddings {
@@ -587,12 +589,14 @@ pub async fn concurrency_limit_middleware(
                         }
                     }
                 }
-                Err(_) => {
+                Err(error) => {
+                    observe::queue_rejected(&error);
                     warn!("Request queue is full, returning 429");
                     too_many_requests(&token_bucket).await
                 }
             }
         } else {
+            observe::queue_rejected(QueueRejection::Disabled);
             warn!("No tokens available and queuing is disabled, returning 429");
             too_many_requests(&token_bucket).await
         }

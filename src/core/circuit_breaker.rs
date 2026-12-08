@@ -97,6 +97,11 @@ impl CircuitBreaker {
     /// Get the current state
     pub fn state(&self) -> CircuitState {
         self.check_and_update_state();
+        self.peek_state()
+    }
+
+    /// Read the recorded state without admitting a probe or advancing the circuit timer.
+    pub fn peek_state(&self) -> CircuitState {
         *self.state.read().unwrap()
     }
 
@@ -383,6 +388,7 @@ mod tests {
         // Wait for timeout
         thread::sleep(Duration::from_millis(150));
 
+        assert_eq!(cb.peek_state(), CircuitState::Open);
         // Circuit should be half-open
         assert_eq!(cb.state(), CircuitState::HalfOpen);
         assert!(cb.can_execute());

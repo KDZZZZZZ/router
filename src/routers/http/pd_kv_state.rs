@@ -136,13 +136,17 @@ impl PdKvState {
         }
     }
 
+    pub(super) fn configured_worker_pairs(&self) -> Option<&HashMap<String, HashSet<String>>> {
+        self.worker_pairs.as_ref()
+    }
+
     /// Match Prefill workers with their configured Decode workers.
     pub(super) fn allowed_worker_pairs(
         &self,
         prefill: &[Arc<dyn Worker>],
         decode: &[Arc<dyn Worker>],
     ) -> Option<HashSet<(PdEndpoint, PdEndpoint)>> {
-        let configured = self.worker_pairs.as_ref()?;
+        let configured = self.configured_worker_pairs()?;
         let mut allowed = HashSet::new();
         for p in prefill {
             for d in decode {

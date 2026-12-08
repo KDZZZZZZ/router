@@ -1,4 +1,5 @@
-use crate::core::Worker;
+use crate::config::KvConnector;
+use crate::core::{CircuitState, Worker, WorkerId, WorkerType};
 use crate::policies::{
     AffinityKey, AffinityRecord, PdWorkPrices, PrefillWorkEstimate, RequestHeaders,
     ValidatedWorkPrices,
@@ -62,7 +63,7 @@ impl PdEndpoint {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum Stage {
+pub(crate) enum Stage {
     Prefill,
     Decode,
 }
@@ -164,7 +165,37 @@ impl PdLoadSample {
     }
 }
 
-pub(super) type Loads = HashMap<(Stage, PdEndpoint), PdLoadSample>;
+pub(crate) type Loads = HashMap<(Stage, PdEndpoint), PdLoadSample>;
+
+/// A read-only cut of the inputs to P/D routing. Unequal revisions mean the
+/// worker inventory changed while this cut was being assembled.
+#[derive(Debug)]
+pub(crate) struct PdRoutingSnapshot<'a> {
+    pub workers: Vec<PdWorkerSnapshot>,
+    pub registry_revision: (u64, u64),
+    pub zmq: Option<PdZmqSnapshot>,
+    pub reservations: Loads,
+    pub configured_pairs: Option<&'a HashMap<String, HashSet<String>>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct PdWorkerSnapshot {
+    pub id: WorkerId,
+    pub worker_type: WorkerType,
+    pub endpoint: PdEndpoint,
+    pub model: String,
+    pub width: usize,
+    pub healthy: bool,
+    pub circuit: CircuitState,
+}
+
+#[derive(Debug)]
+pub(crate) struct PdZmqSnapshot {
+    pub prefill: Vec<(String, String, Option<usize>)>,
+    pub decode: Vec<(String, String, Option<usize>)>,
+    pub connector: KvConnector,
+    pub configured_width: usize,
+}
 
 /// Backend-effective tokens prepared outside the admission transaction.
 #[derive(Debug, Clone)]
@@ -300,8 +331,7 @@ impl PdLoadManager {
             .collect()
     }
 
-    #[cfg(test)]
-    #[cfg_attr(coverage_nightly, coverage(off))]
+    /// One copy per busy endpoint and stage. Callers aggregate and serialize after unlocking.
     pub(super) fn snapshot(&self) -> Loads {
         self.loads.lock().clone()
     }
@@ -689,6 +719,12 @@ impl Drop for DecodeBodyGuard {
 }
 
 impl PdAttempt {
+    pub(super) fn observed_prompt_tokens(&self) -> Option<usize> {
+        self.0
+            .decode_prompt_tokens
+            .and_then(|n| usize::try_from(n).ok())
+    }
+
     pub(super) fn attach_workers(
         &self,
         prefill_worker: Arc<dyn Worker>,
