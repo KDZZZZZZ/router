@@ -60,6 +60,8 @@ pub struct PdView {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct PodSource {
+    /// A configured watch must complete its initial list before removal is safe.
+    pub configured: bool,
     /// False before the initial list, during a relist, or after a watch error.
     pub synced: bool,
     pub observed_at_ms: Option<u64>,
@@ -217,6 +219,10 @@ pub struct PodInventory {
 }
 
 impl PodInventory {
+    pub(super) fn watch_configured(&self) {
+        self.state.write().source.configured = true;
+    }
+
     /// The caller owns this future. Dropping it closes the watcher and its Kubernetes client.
     pub async fn watch(&self, config: ServiceDiscoveryConfig, clock: Arc<dyn Clock>) {
         if !config.enabled

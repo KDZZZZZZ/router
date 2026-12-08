@@ -5,31 +5,53 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     num::NonZeroU32,
     sync::atomic::{AtomicU64, Ordering},
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 
 mod engine;
+mod topology;
 use super::membership::{PodSource, ReservationEntry};
 use crate::routers::http::pd_types::PdEndpoint;
 pub use engine::*;
+pub use topology::Topology;
 
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
+
+    /// Map this router epoch's monotonic time to Unix milliseconds. A clock
+    /// without a wall-time anchor can observe and replay, but cannot publish
+    /// an external actuation deadline.
+    fn unix_timestamp_ms(&self, _monotonic_ms: u64) -> Option<u64> {
+        None
+    }
 }
 
-pub struct SystemClock(Instant);
+pub struct SystemClock {
+    boot: Instant,
+    unix_boot_ms: Option<u64>,
+}
 
 impl Default for SystemClock {
     fn default() -> Self {
-        Self(Instant::now())
+        Self {
+            boot: Instant::now(),
+            unix_boot_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok()),
+        }
     }
 }
 
 impl Clock for SystemClock {
     fn now_ms(&self) -> u64 {
-        self.0.elapsed().as_millis() as u64
+        self.boot.elapsed().as_millis() as u64
+    }
+
+    fn unix_timestamp_ms(&self, monotonic_ms: u64) -> Option<u64> {
+        self.unix_boot_ms?.checked_add(monotonic_ms)
     }
 }
 
@@ -45,6 +67,10 @@ impl FakeClock {
 impl Clock for FakeClock {
     fn now_ms(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
+    }
+
+    fn unix_timestamp_ms(&self, monotonic_ms: u64) -> Option<u64> {
+        1_700_000_000_000_u64.checked_add(monotonic_ms)
     }
 }
 
@@ -89,6 +115,8 @@ pub enum StrategySpec {
 pub enum PublicationMode {
     #[default]
     Shadow,
+    Pull,
+    Operator,
 }
 
 fn default_dp_size() -> ByRole<NonZeroU32> {
@@ -168,16 +196,39 @@ pub struct GpuBudgetBounds {
     pub max_total_gpus: u64,
 }
 
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DirectionTiming {
+    /// Defaults to zero for growth and the scope's settle_ms for removal.
+    pub stabilization_ms: Option<u64>,
+    /// Minimum interval since the last change of this role.
+    pub cooldown_ms: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoleTiming {
+    pub up: DirectionTiming,
+    pub down: DirectionTiming,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ControllerBounds {
     pub min_units: ByRole<u32>,
     pub max_units: ByRole<u32>,
+    #[serde(alias = "max_up_step")]
     pub max_step_up: u32,
+    #[serde(alias = "max_down_step")]
     pub max_step_down: u32,
     pub gpu_budget: Option<GpuBudgetBounds>,
     pub settle_ms: u64,
     pub intent_ttl_ms: u64,
+    pub timing: ByRole<RoleTiming>,
+    pub error_backoff_ms: u64,
+    /// Operator assertion that the actuator coordinates removal of live units.
+    pub drain_supported: bool,
+    pub topology: Topology,
 }
 
 impl Default for ControllerBounds {
@@ -196,6 +247,10 @@ impl Default for ControllerBounds {
             gpu_budget: None,
             settle_ms: 60_000,
             intent_ttl_ms: 30_000,
+            timing: ByRole::default(),
+            error_backoff_ms: 30_000,
+            drain_supported: false,
+            topology: Topology::default(),
         }
     }
 }
@@ -300,6 +355,7 @@ impl ScopePolicy {
                 self.id
             ));
         }
+        b.topology.validate(b)?;
         Ok(())
     }
 }
@@ -312,6 +368,47 @@ fn schema_version() -> String {
 }
 fn collection_interval() -> u64 {
     5_000
+}
+
+fn feedback_max_skew_ms() -> u64 {
+    30_000
+}
+
+/// Only the digest is retained. The credential is omitted from serialized config.
+#[derive(Clone)]
+pub struct OperatorToken([u8; 32]);
+
+impl std::fmt::Debug for OperatorToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OperatorToken([redacted])")
+    }
+}
+
+impl std::str::FromStr for OperatorToken {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        use sha2::{Digest, Sha256};
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("operator_bearer_token must be a nonempty bearer credential");
+        }
+        Ok(Self(Sha256::digest(value.as_bytes()).into()))
+    }
+}
+
+impl<'de> Deserialize<'de> for OperatorToken {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl OperatorToken {
+    pub(crate) fn matches(&self, candidate: &str) -> bool {
+        use sha2::{Digest, Sha256};
+        self.0 == <[u8; 32]>::from(Sha256::digest(candidate.as_bytes()))
+    }
 }
 
 /// Explicit selectors also permit observing Pods when routing uses static
@@ -349,6 +446,11 @@ pub struct ScalingConfig {
     pub schema_version: String,
     #[serde(default)]
     pub publication_mode: PublicationMode,
+    /// When present, only this credential may write operator feedback.
+    #[serde(default, skip_serializing)]
+    pub operator_bearer_token: Option<OperatorToken>,
+    #[serde(default = "feedback_max_skew_ms")]
+    pub feedback_max_skew_ms: u64,
     #[serde(default = "collection_interval")]
     pub interval_ms: u64,
     /// Keys are worker base URLs (without a DP suffix). gRPC workers must
@@ -662,6 +764,9 @@ pub struct Snapshot {
     pub start_ms: u64,
     pub end_ms: u64,
     pub ingress: IngressWindow,
+    /// Receipt from the Router ingress window cut. Empty observed windows
+    /// can prove idle; a missing heartbeat cannot.
+    pub ingress_observed_at_ms: Option<u64>,
     pub units: Vec<UnitWindow>,
     pub membership_observed_at_ms: Option<u64>,
     pub pod_source: PodSource,
@@ -698,6 +803,7 @@ pub struct ScopeSummary<'a> {
     pub end_ms: u64,
     pub live_end: u64,
     pub ingress: &'a IngressWindow,
+    pub ingress_age_ms: Option<u64>,
     pub units: ByRole<RoleSummary>,
     pub membership_age_ms: Option<u64>,
     pub pod_age_ms: Option<u64>,
@@ -783,6 +889,7 @@ impl Snapshot {
             start_ms: self.start_ms,
             end_ms: self.end_ms,
             ingress: &self.ingress,
+            ingress_age_ms: self.age(self.ingress_observed_at_ms),
             live_end: self.ingress.live_end(),
             units,
             membership_age_ms: self.age(self.membership_observed_at_ms),
@@ -802,6 +909,7 @@ impl Snapshot {
 #[serde(rename_all = "snake_case")]
 pub enum RoleProposal {
     Hold,
+    Insufficient,
     Delta(i32),
 }
 
@@ -826,9 +934,12 @@ impl ScalingStrategy for ObserveOnly {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Intent {
-    pub id: uuid::Uuid,
+    pub intent_id: uuid::Uuid,
+    /// Monotonic per scope and epoch. Renewals retain this sequence.
+    pub sequence: u64,
+    /// Latest snapshot that warranted this lease.
     pub basis: SnapshotKey,
     pub base_units: ByRole<u32>,
     pub target_units: ByRole<u32>,
@@ -836,11 +947,87 @@ pub struct Intent {
     pub valid_until_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+impl Intent {
+    pub fn is_valid_at(&self, now_ms: u64) -> bool {
+        self.issued_at_ms <= now_ms && now_ms < self.valid_until_ms
+    }
+}
+
+/// A read-only desired count, independent of how many units are routable.
+/// A missing role carries no update. Each known count retains its own receipt time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformObservation {
+    pub desired_units: ByRole<Option<u32>>,
+    pub observed_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActuatorStatus {
+    Accepted,
+    Applied,
+    Failed,
+    Conflict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActuatorFeedback {
+    pub router_epoch: uuid::Uuid,
+    pub intent_id: uuid::Uuid,
+    pub sequence: u64,
+    pub observed_at_ms: u64,
+    pub status: ActuatorStatus,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ControlInput {
+    pub platform: Option<PlatformObservation>,
+    pub feedback: Option<ActuatorFeedback>,
+}
+
+/// Physical readiness and inventory are independent of scrape coverage. The
+/// effective pair also accounts for the platform and outstanding intent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct RolloutStatus {
+    pub ready_units: ByRole<u32>,
+    pub observed_units: ByRole<u32>,
+    pub desired_units: ByRole<Option<u32>>,
+    pub effective_units: ByRole<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "reason", content = "role", rename_all = "snake_case")]
+pub enum BlockReason {
+    InvalidSnapshot,
+    AwaitingObservation,
+    StaleMembership,
+    StaleIngress,
+    StalePlatform(Role),
+    PartialUnit(Role),
+    RolloutInFlight(Role),
+    InsufficientEvidence(Role),
+    InsufficientDemand(Role),
+    InsufficientHeadroom(Role),
+    IncompleteTelemetry(Role),
+    IdleUnconfirmed,
+    DrainUnsupported(Role),
+    Stabilizing(Role),
+    Cooldown(Role),
+    ActuatorBackoff,
+    ActiveIntent,
+    UnitBounds,
+    StepLimit,
+    GpuBudget,
+    Topology,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
 pub enum Decision {
     Hold,
-    Blocked(String),
+    Blocked(BlockReason),
     Recommend(Intent),
 }
 

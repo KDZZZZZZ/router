@@ -1,0 +1,37 @@
+# promtool test rules src/scaling/publish/prometheus/lease.test.yml
+evaluation_interval: 1s
+tests:
+  - interval: 1s
+    input_series:
+      - series: 'vllm_router_scaling_base_units{instance="router:29000",scope="chat",role="decode"}'
+        values: '4 _ _ _ 4 stale'
+      - series: 'vllm_router_scaling_target_units{instance="router:29000",scope="chat",role="decode"}'
+        values: '5 _ _ _ 4 stale'
+      - series: 'vllm_router_scaling_valid_until_timestamp_seconds{instance="router:29000",scope="chat",role="decode"}'
+        values: '2 _ _ _ 0 stale'
+    promql_expr_test:
+      - expr: &query |
+          (
+            vllm_router_scaling_target_units{instance="router:29000",scope="chat",role="decode"}
+            and
+            (vllm_router_scaling_valid_until_timestamp_seconds{instance="router:29000",scope="chat",role="decode"} > time())
+          )
+          or vllm_router_scaling_base_units{instance="router:29000",scope="chat",role="decode"}
+        eval_time: 1s
+        exp_samples:
+          - labels: 'vllm_router_scaling_target_units{instance="router:29000",scope="chat",role="decode"}'
+            value: 5
+      - expr: *query
+        eval_time: 2s
+        exp_samples: &base
+          - labels: 'vllm_router_scaling_base_units{instance="router:29000",scope="chat",role="decode"}'
+            value: 4
+      - expr: *query
+        eval_time: 3s
+        exp_samples: *base
+      - expr: *query
+        eval_time: 4s
+        exp_samples: *base
+      - expr: *query
+        eval_time: 5s
+        exp_samples: []

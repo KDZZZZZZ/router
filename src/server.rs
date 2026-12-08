@@ -28,7 +28,7 @@ use axum::{
     extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     serve,
     serve::{Listener, ListenerExt},
     Json, Router,
@@ -148,6 +148,12 @@ async fn sink_handler() -> Response {
 /// Transparent proxy handler for unmatched routes
 /// Routes requests through the router's route_transparent method
 async fn transparent_proxy_handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    // The router owns this admin namespace even when scaling is disabled.
+    // An unmatched feedback request must never forward its bearer token to a worker.
+    let path = req.uri().path();
+    if path == "/scaling/v1/scopes" || path.starts_with("/scaling/v1/scopes/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let headers = req.headers().clone();
 
     // Check authorization
@@ -555,6 +561,38 @@ async fn authorize_request(
     } else {
         Err((StatusCode::UNAUTHORIZED, AUTH_FAILURE_MESSAGE).into_response())
     }
+}
+
+async fn authorize_scaling_writer(
+    state: &Arc<AppState>,
+    scaling: &ScalingRuntime,
+    headers: &http::HeaderMap,
+) -> Result<(), Response> {
+    let denied = || {
+        (
+            StatusCode::UNAUTHORIZED,
+            "operator bearer credential required",
+        )
+            .into_response()
+    };
+    let mut values = headers.get_all(http::header::AUTHORIZATION).iter();
+    let token = values
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|auth| auth.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|token| !token.is_empty() && values.next().is_none())
+        .ok_or_else(denied)?;
+    if let Some(dedicated) = &scaling.operator_bearer_token {
+        return dedicated.matches(token).then_some(()).ok_or_else(denied);
+    }
+    if state.context.router_config.api_key.as_deref() == Some(token) {
+        return Ok(());
+    }
+    if state.context.api_key_validation_urls.is_empty() {
+        return Err(denied());
+    }
+    authorize_request(state, headers).await
 }
 
 async fn add_worker(
@@ -997,6 +1035,26 @@ pub fn build_app_with_options(
         struct ScopeQuery {
             view: Option<String>,
         }
+        let writer = scaling.clone();
+        admin_routes = admin_routes.route(
+            "/scaling/v1/scopes/{id}/feedback",
+            put(
+                move |State(state): State<Arc<AppState>>,
+                      id: Result<Path<String>, axum::extract::rejection::PathRejection>,
+                      request: Request| async move {
+                    let response =
+                        match authorize_scaling_writer(&state, &writer, request.headers()).await {
+                            Err(denied) => denied,
+                            Ok(()) => match id {
+                                Ok(Path(id)) => scaling::publish::put(&writer, &id, request).await,
+                                Err(error) => error.into_response(),
+                            },
+                        };
+                    scaling::publish::no_store(response)
+                },
+            )
+            .layer(DefaultBodyLimit::max(16 * 1024)),
+        );
         admin_routes = admin_routes.route(
             "/scaling/v1/scopes/{id}",
             get(
@@ -1112,9 +1170,16 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
 
     // Initialize prometheus metrics exporter
     println!("DEBUG: Initializing Prometheus metrics");
-    if let Some(prometheus_config) = config.prometheus_config {
-        metrics::start_prometheus(prometheus_config);
-    }
+    let prometheus = match config.prometheus_config {
+        Some(prometheus_config) => Some(
+            metrics::start_router_prometheus(
+                prometheus_config,
+                scaling_config.as_ref().is_some_and(|cfg| cfg.enabled),
+            )
+            .await?,
+        ),
+        None => None,
+    };
     println!("DEBUG: Prometheus metrics initialized");
 
     info!(
@@ -1277,6 +1342,9 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         )?,
         None => None,
     };
+    if let (Some(prometheus), Some(runtime)) = (&prometheus, &scaling) {
+        prometheus.attach_scaling(runtime);
+    }
 
     // Start the service discovery if enabled
     if let Some(service_discovery_config) = config.service_discovery_config {

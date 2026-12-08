@@ -77,6 +77,7 @@ fn snapshot() -> Snapshot {
         start_ms: 200,
         end_ms: 2200,
         ingress: IngressWindow::empty(SloSpec::default()),
+        ingress_observed_at_ms: Some(2200),
         units: Vec::new(),
         reservations: Vec::new(),
         pod_source: Default::default(),

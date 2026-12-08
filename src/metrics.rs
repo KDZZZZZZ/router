@@ -1,8 +1,10 @@
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
-use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::time::Duration;
+
+use crate::scaling::ScalingRuntime;
 
 /// Metadata reused with the cached per-worker gauge key.
 static WORKER_LOAD_METADATA: LazyLock<metrics::Metadata<'static>> =
@@ -524,29 +526,142 @@ pub fn init_metrics() {
     );
 }
 
-pub fn start_prometheus(config: PrometheusConfig) {
+const PROMETHEUS_UPKEEP: Duration = Duration::from_secs(5 * 60);
+
+fn prometheus_builder() -> PrometheusBuilder {
     let duration_matcher = Matcher::Suffix(String::from("duration_seconds"));
     let duration_bucket = [
         0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0, 45.0,
         60.0, 90.0, 120.0, 180.0, 240.0,
     ];
 
-    let ip_addr: IpAddr = config
-        .host
-        .parse()
-        .unwrap_or(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)));
-    let socket_addr = SocketAddr::new(ip_addr, config.port);
-
-    let builder = PrometheusBuilder::new()
-        .with_http_listener(socket_addr)
-        .upkeep_timeout(Duration::from_secs(5 * 60));
-    let builder = set_program_scheduling_buckets(builder);
-    builder
+    set_program_scheduling_buckets(PrometheusBuilder::new().upkeep_timeout(PROMETHEUS_UPKEEP))
         .set_buckets_for_metric(duration_matcher, &duration_bucket)
         .expect("failed to set duration bucket")
+}
+
+fn prometheus_address(config: &PrometheusConfig) -> SocketAddr {
+    let ip = config
+        .host
+        .parse()
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    SocketAddr::new(ip, config.port)
+}
+
+/// Detached exporter for embedders, including callers outside a Tokio runtime.
+pub fn start_prometheus(config: PrometheusConfig) {
+    prometheus_builder()
+        .with_http_listener(prometheus_address(&config))
         .install()
         .expect("failed to install Prometheus metrics exporter");
     init_metrics();
+}
+
+type ScalingHook = Arc<OnceLock<Weak<ScalingRuntime>>>;
+
+/// The server owns the listener and its upkeep loop. The optional publication
+/// hook belongs to this listener and never keeps a scaling runtime alive.
+pub(crate) struct PrometheusServer {
+    scaling: Option<ScalingHook>,
+    _shutdown: tokio::sync::oneshot::Sender<()>,
+}
+
+impl PrometheusServer {
+    pub(crate) fn serve(
+        listener: tokio::net::TcpListener,
+        handle: PrometheusHandle,
+        scaling_enabled: bool,
+    ) -> Self {
+        let scaling = scaling_enabled.then(|| Arc::new(OnceLock::new()));
+        let app = axum::Router::new()
+            .fallback(prometheus_scrape)
+            .with_state((handle.clone(), scaling.clone()));
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let server = axum::serve(listener, app).with_graceful_shutdown(async {
+                let _ = stopped.await;
+            });
+            let upkeep = async move {
+                loop {
+                    tokio::time::sleep(PROMETHEUS_UPKEEP).await;
+                    handle.run_upkeep();
+                }
+            };
+            tokio::select! {
+                result = server => if let Err(error) = result {
+                    tracing::error!(%error, "Prometheus listener failed");
+                },
+                () = upkeep => unreachable!(),
+            }
+        });
+        Self {
+            scaling,
+            _shutdown: shutdown,
+        }
+    }
+
+    pub(crate) fn attach_scaling(&self, runtime: &Arc<ScalingRuntime>) {
+        if let Some(hook) = &self.scaling {
+            hook.set(Arc::downgrade(runtime))
+                .expect("scaling already attached");
+        }
+    }
+}
+
+/// Start the recorder before router initialization so startup observations are
+/// retained. A later router in the same process can reuse the global recorder.
+pub(crate) async fn start_router_prometheus(
+    config: PrometheusConfig,
+    scaling_enabled: bool,
+) -> anyhow::Result<PrometheusServer> {
+    use anyhow::Context;
+
+    static HANDLE: LazyLock<Result<PrometheusHandle, String>> = LazyLock::new(|| {
+        let handle = prometheus_builder()
+            .install_recorder()
+            .map_err(|e| e.to_string())?;
+        init_metrics();
+        Ok(handle)
+    });
+    let address = prometheus_address(&config);
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .with_context(|| format!("failed to bind Prometheus listener at {address}"))?;
+    let handle = HANDLE.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(PrometheusServer::serve(
+        listener,
+        handle.clone(),
+        scaling_enabled,
+    ))
+}
+
+async fn prometheus_scrape(
+    uri: http::Uri,
+    axum::extract::State((handle, hook)): axum::extract::State<(
+        PrometheusHandle,
+        Option<ScalingHook>,
+    )>,
+) -> impl axum::response::IntoResponse {
+    // metrics-exporter-prometheus 0.17 serves /health and otherwise renders
+    // text/plain on every path and HTTP method, off the async executor.
+    let body = if uri.path() == "/health" {
+        "OK".to_owned()
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let mut rendered = handle.render();
+            if let Some(runtime) = hook
+                .as_ref()
+                .and_then(|hook| hook.get())
+                .and_then(Weak::upgrade)
+            {
+                runtime.append_prometheus(&mut rendered);
+            }
+            rendered
+        })
+        .await
+        .expect("Prometheus render task failed")
+    };
+    ([(http::header::CONTENT_TYPE, "text/plain")], body)
 }
 
 fn set_program_scheduling_buckets(builder: PrometheusBuilder) -> PrometheusBuilder {
@@ -1597,6 +1712,50 @@ impl TokenizerMetrics {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[tokio::test]
+    async fn scaling_disabled_scrapes_keep_exporter_http_behavior_and_stop_on_drop() {
+        let recorder = prometheus_builder().build_recorder();
+        metrics::with_local_recorder(&recorder, || gauge!("example_gauge").set(7.0));
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = PrometheusServer::serve(listener, recorder.handle(), false);
+        assert!(server.scaling.is_none());
+
+        let client = reqwest::Client::new();
+        for (method, path) in [
+            (reqwest::Method::GET, "/metrics"),
+            (reqwest::Method::POST, "/custom?job=router"),
+            (reqwest::Method::GET, "/health?check"),
+        ] {
+            let response = client
+                .request(method, format!("http://{address}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), http::StatusCode::OK);
+            assert_eq!(response.headers()[http::header::CONTENT_TYPE], "text/plain");
+            let body = response.text().await.unwrap();
+            if path.starts_with("/health") {
+                assert_eq!(body, "OK");
+            } else {
+                assert_eq!(body, recorder.handle().render());
+                assert!(body.contains("example_gauge 7"));
+                assert!(!body.contains("vllm_router_scaling_"));
+            }
+        }
+
+        drop(server);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tokio::net::TcpStream::connect(address).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping server should close its scrape listener");
+    }
 
     #[test]
     fn publishes_routing_metric_descriptions_and_buckets() {

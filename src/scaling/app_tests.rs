@@ -21,6 +21,54 @@ use crate::{
 const SCOPE_PATH: &str = "/scaling/v1/scopes/chat";
 const LONG_INTERVAL_MS: u64 = 3_600_000;
 
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod feedback;
+
+#[test]
+fn quiet_pod_watch_relists_within_the_shortest_scope_freshness_window() {
+    use super::{contract::ScopePolicy, pod_watch_config};
+    use crate::service_discovery::ServiceDiscoveryConfig;
+
+    let watch = ServiceDiscoveryConfig {
+        enabled: true,
+        pd_mode: true,
+        prefill_selector: [("role".into(), "prefill".into())].into(),
+        ..Default::default()
+    };
+    let default_scope: ScopePolicy = serde_json::from_value(json!({
+        "id":"chat","binding":{"model":"test"}
+    }))
+    .unwrap();
+    let interval = |watch, scopes: &[ScopePolicy]| {
+        pod_watch_config(Some(watch), scopes)
+            .unwrap()
+            .check_interval
+    };
+    assert_eq!(watch.check_interval, Duration::from_secs(60));
+    assert_eq!(
+        interval(watch.clone(), std::slice::from_ref(&default_scope)),
+        Duration::from_secs(15)
+    );
+
+    let mut shorter = default_scope.clone();
+    shorter.observations.max_source_age_ms = 5_001;
+    let scopes = [default_scope, shorter];
+    assert_eq!(
+        interval(watch.clone(), &scopes),
+        Duration::from_millis(2_501)
+    );
+    assert_eq!(
+        interval(
+            ServiceDiscoveryConfig {
+                check_interval: Duration::from_secs(2),
+                ..watch
+            },
+            &scopes
+        ),
+        Duration::from_secs(2)
+    );
+}
+
 async fn state(
     capacity: usize,
     queue: Option<mpsc::Sender<QueuedRequest>>,
@@ -205,6 +253,282 @@ async fn live_publication_advances_after_inference_and_prior_evaluation_stays_im
     assert_eq!(
         read["router_epoch"],
         held.snapshot.key.router_epoch.to_string()
+    );
+}
+
+#[tokio::test]
+async fn scripted_scope_get_publishes_one_evaluation_across_clock_advances() {
+    use super::contract::{
+        ActuatorFeedback, ActuatorStatus, ByRole, Clock, ControlInput, Decision, FakeClock,
+        PlatformObservation, Proposal, PublicationMode, RoleProposal, ScalingStrategy, ScopePolicy,
+        Snapshot,
+    };
+    use crate::core::{BasicWorker, WorkerType};
+    use axum::{routing::get as route_get, Json};
+    use std::collections::BTreeMap;
+
+    struct Scripted;
+    impl ScalingStrategy for Scripted {
+        fn propose(&self, snapshot: &Snapshot, _: &ScopePolicy) -> Proposal {
+            Proposal::Independent(ByRole {
+                prefill: if snapshot.key.sequence == 2 {
+                    RoleProposal::Delta(1)
+                } else {
+                    RoleProposal::Hold
+                },
+                decode: RoleProposal::Hold,
+            })
+        }
+    }
+
+    let worker = Router::new()
+        .route("/{stage}/v1/models", route_get(|| async { Json(json!({"data":[{"id":"test"}]})) }))
+        .route("/{stage}/metrics", route_get(|| async {
+            concat!(
+                "vllm:num_requests_running{engine=\"0\",model_name=\"test\"} 2\n",
+                "vllm:num_requests_waiting{engine=\"0\",model_name=\"test\"} 1\n",
+                "vllm:num_requests_waiting_by_reason{engine=\"0\",model_name=\"test\",reason=\"capacity\"} 1\n"
+            )
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let serving = tokio::spawn(async move { axum::serve(listener, worker).await.unwrap() });
+    for mode in [
+        PublicationMode::Shadow,
+        PublicationMode::Pull,
+        PublicationMode::Operator,
+    ] {
+        let state = state(0, None, false).await;
+        let register = |stage: &str, role| {
+            state
+                .context
+                .worker_registry
+                .register(Arc::new(BasicWorker::new(
+                    format!("{origin}/{stage}"),
+                    role,
+                )))
+        };
+        register(
+            "p1",
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        );
+        register("d1", WorkerType::Decode);
+        let clock = Arc::new(FakeClock::default());
+        let config = serde_json::from_value(json!({
+            "interval_ms": LONG_INTERVAL_MS,
+            "publication_mode": mode,
+            "scopes": [{"id":"chat","binding":{"model":"test"},"bounds":{"settle_ms":0}}]
+        }))
+        .unwrap();
+        let strategy: Arc<dyn ScalingStrategy> = Arc::new(Scripted);
+        let runtime = ScalingRuntime::start_with_strategies(
+            config,
+            state.router.clone(),
+            state.context.client.clone(),
+            None,
+            None,
+            clock.clone(),
+            BTreeMap::from([("chat".into(), strategy)]),
+        )
+        .unwrap()
+        .unwrap();
+        let app = mount(state.clone(), Some(runtime.clone()));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while runtime.evaluation("chat").unwrap().snapshot.key.sequence == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        clock.advance(100);
+        assert_429(app.clone().oneshot(inference()).await.unwrap()).await;
+        let growing = runtime.refresh("chat").await.unwrap();
+        let Decision::Recommend(intent) = &growing.decision else {
+            panic!("expected growth, observed {:?}", growing.decision);
+        };
+        let report = document(get(&app, SCOPE_PATH, false).await).await;
+        assert_eq!(report["mode"], json!(mode));
+        assert_eq!(report["snapshot_key"], json!(growing.snapshot.key));
+        assert_eq!(
+            report["decision"]["detail"]["basis"],
+            report["snapshot_key"]
+        );
+        assert_eq!(
+            report["decision"]["detail"]["target_units"],
+            json!({"prefill":2,"decode":1})
+        );
+        assert_eq!(report["summary"]["end_ms"], 100);
+        assert_eq!(
+            report["summary"]["ingress"]["outcomes"]["capacity_unattributed"],
+            1
+        );
+        assert_eq!(
+            growing.actuation_lease(clock.now_ms()).is_some(),
+            mode != PublicationMode::Shadow
+        );
+        assert!(growing.actuation_lease(intent.valid_until_ms).is_none());
+
+        let mut foreign = intent.basis.clone();
+        foreign.router_epoch = uuid::Uuid::nil();
+        assert!(matches!(
+            runtime
+                .refresh_with_control(&foreign, ControlInput::default())
+                .await,
+            Err(super::RefreshError::InvalidBasis)
+        ));
+        assert!(Arc::ptr_eq(&growing, &runtime.evaluation("chat").unwrap()));
+
+        // Reconcile the platform target against a real, newly registered unit.
+        register(
+            "p2",
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        );
+        clock.advance(50);
+        let feedback = ActuatorFeedback {
+            router_epoch: intent.basis.router_epoch,
+            intent_id: intent.intent_id,
+            sequence: intent.sequence,
+            observed_at_ms: clock.now_ms(),
+            status: ActuatorStatus::Applied,
+        };
+        let platform = PlatformObservation {
+            desired_units: ByRole {
+                prefill: Some(2),
+                decode: Some(1),
+            },
+            observed_at_ms: clock.now_ms(),
+        };
+        let wrong_intent = ControlInput {
+            feedback: Some(ActuatorFeedback {
+                sequence: intent.sequence + 1,
+                ..feedback.clone()
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            runtime
+                .refresh_with_control(&intent.basis, wrong_intent)
+                .await,
+            Err(super::RefreshError::IntentMismatch)
+        ));
+        let settled = runtime
+            .refresh_with_control(
+                &intent.basis,
+                ControlInput {
+                    platform: Some(platform.clone()),
+                    feedback: Some(feedback.clone()),
+                },
+            )
+            .await
+            .unwrap();
+        let read = document(get(&app, &format!("{SCOPE_PATH}?view=units"), false).await).await;
+        assert_eq!(read["snapshot_key"], json!(settled.snapshot.key));
+        assert_eq!(read["summary"]["start_ms"], 100);
+        assert_eq!(read["summary"]["end_ms"], 150);
+        assert_eq!(read["summary"]["units"]["prefill"]["complete_units"], 2);
+        assert_eq!(read["decision"]["kind"], "hold");
+        assert_eq!(read["feedback"], json!(feedback));
+        assert_eq!(read["platform"], json!(platform));
+        assert!(settled.actuation_lease(clock.now_ms()).is_none());
+        assert_eq!(growing.snapshot.key.sequence, 2);
+        assert_eq!(growing.snapshot.ingress.outcomes.capacity_unattributed, 1);
+
+        let stale = ControlInput {
+            platform: Some(PlatformObservation {
+                observed_at_ms: 100,
+                ..platform
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            runtime
+                .refresh_with_control(&settled.snapshot.key, stale)
+                .await,
+            Err(super::RefreshError::InvalidReceipt)
+        ));
+        assert!(Arc::ptr_eq(&settled, &runtime.evaluation("chat").unwrap()));
+
+        clock.advance(1);
+        let (one, two) = tokio::join!(runtime.refresh("chat"), runtime.refresh("chat"));
+        let mut sequences = [
+            one.unwrap().snapshot.key.sequence,
+            two.unwrap().snapshot.key.sequence,
+        ];
+        sequences.sort();
+        assert_eq!(sequences, [4, 5]);
+        let latest = runtime.evaluation("chat").unwrap();
+        assert_eq!(latest.control.feedback, Some(feedback));
+        assert_eq!(
+            latest.control.platform.as_ref().unwrap().observed_at_ms,
+            150
+        );
+    }
+    serving.abort();
+}
+
+#[tokio::test]
+async fn scope_get_retains_each_roles_latest_desired_count_across_partial_reports() {
+    use super::contract::{ByRole, ControlInput, FakeClock, PlatformObservation};
+
+    let state = state(1, None, false).await;
+    let config = serde_json::from_value(json!({
+        "interval_ms": LONG_INTERVAL_MS, "scopes": [{"id":"chat","binding":{"model":"test"}}]
+    }))
+    .unwrap();
+    let clock = Arc::new(FakeClock::default());
+    clock.advance(100);
+    let runtime = ScalingRuntime::start(
+        config,
+        state.router.clone(),
+        state.context.client.clone(),
+        None,
+        None,
+        clock,
+    )
+    .unwrap()
+    .unwrap();
+    let app = mount(state, Some(runtime.clone()));
+    let basis = runtime.evaluation("chat").unwrap().snapshot.key.clone();
+    let report = |prefill, decode, observed_at_ms| ControlInput {
+        platform: Some(PlatformObservation {
+            desired_units: ByRole { prefill, decode },
+            observed_at_ms,
+        }),
+        ..Default::default()
+    };
+    for input in [
+        report(Some(4), None, 60),
+        report(None, Some(5), 60),
+        report(None, Some(6), 100),
+        report(Some(8), None, 90),
+    ] {
+        runtime.refresh_with_control(&basis, input).await.unwrap();
+    }
+    let last = document(get(&app, SCOPE_PATH, false).await).await;
+    assert_eq!(
+        last["rollout"]["desired_units"],
+        json!({"prefill":8, "decode":6})
+    );
+    assert_eq!(
+        last["platform"]["desired_units"],
+        json!({"prefill":8, "decode":null})
+    );
+    assert_eq!(last["platform"]["observed_at_ms"], 90);
+    for invalid in [report(None, Some(4), 99), report(Some(7), None, 90)] {
+        assert!(matches!(
+            runtime.refresh_with_control(&basis, invalid).await,
+            Err(super::RefreshError::InvalidReceipt)
+        ));
+    }
+    let next = runtime.refresh("chat").await.unwrap();
+    assert_eq!(
+        json!(next.rollout.desired_units),
+        last["rollout"]["desired_units"]
     );
 }
 
