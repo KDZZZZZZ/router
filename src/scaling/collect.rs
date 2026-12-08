@@ -1,7 +1,6 @@
 //! Background observation of worker endpoints. A failed or absent sample
 //! breaks its counter interval. The next valid scrape establishes a baseline.
 mod metrics;
-mod probes;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -11,11 +10,9 @@ use futures_util::stream::{self, StreamExt};
 
 use super::contract::Clock;
 pub use super::contract::{
-    CapabilityStatus, EngineLimits, EngineTelemetry, IntervalStatus, Limit, LimitSource,
-    MetricsStatus, NativeHistogram, ProbeReceipt, ProbeStatus, TokenDeltas,
+    EngineTelemetry, IntervalStatus, MetricsStatus, NativeHistogram, TokenDeltas,
 };
 use metrics::{Sample, Scrape};
-use probes::Transport;
 
 const MAX_METRICS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONCURRENT_ENDPOINTS: usize = 8;
@@ -33,83 +30,115 @@ pub struct EngineTarget {
 struct Baseline {
     received_ms: u64,
     metrics_base: String,
-    server_instance_id: Option<String>,
-    process_started: Option<String>,
+    process_started: Option<f64>,
     sample: Sample,
 }
 
 pub struct WorkerCollector {
-    transport: Transport,
+    client: reqwest::Client,
+    api_key: Option<String>,
+    clock: Arc<dyn Clock>,
     previous: BTreeMap<EngineTarget, Baseline>,
 }
 
-fn metrics_base<'a>(base: &'a str, mappings: &'a BTreeMap<String, String>) -> Option<&'a str> {
+fn metrics_base(worker: &str, mappings: &BTreeMap<String, String>) -> Option<String> {
     let address = mappings
-        .get(base)
-        .map_or(base, String::as_str)
-        .trim_end_matches('/');
-    (address.starts_with("http://") || address.starts_with("https://")).then_some(address)
+        .get(worker)
+        .or_else(|| mappings.get(&format!("{worker}/")))
+        .map_or(worker, String::as_str);
+    let base = url::Url::parse(address).ok()?;
+    matches!(base.scheme(), "http" | "https")
+        .then(|| base.as_str().trim_end_matches('/').to_owned())
 }
 
 impl WorkerCollector {
     pub fn new(client: reqwest::Client, api_key: Option<String>, clock: Arc<dyn Clock>) -> Self {
         Self {
-            transport: Transport {
-                client,
-                api_key,
-                clock,
-                timeout: Duration::from_secs(2),
-            },
+            client,
+            api_key,
+            clock,
             previous: BTreeMap::new(),
         }
     }
 
-    /// Return one result per expected target, in input order. A shared worker
-    /// control endpoint and a shared metrics address are each fetched once.
+    /// The membership owner changed while these HTTP requests were in flight.
+    pub(in crate::scaling) fn invalidate<'a>(
+        &mut self,
+        targets: impl Iterator<Item = &'a EngineTarget>,
+    ) {
+        for target in targets {
+            self.previous.remove(target);
+        }
+    }
+
+    async fn scrape(&self, endpoint: &str) -> Result<(Scrape, u64), MetricsStatus> {
+        let mut request = self
+            .client
+            .get(format!("{endpoint}/metrics"))
+            .timeout(Duration::from_secs(2));
+        if let Some(key) = &self.api_key {
+            request = request.bearer_auth(key);
+        }
+        let mut response = request
+            .send()
+            .await
+            .map_err(|_| MetricsStatus::Unavailable)?;
+        if !response.status().is_success() {
+            return Err(MetricsStatus::Unavailable);
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_METRICS_BYTES as u64)
+        {
+            return Err(MetricsStatus::InvalidSample);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| MetricsStatus::Unavailable)?
+        {
+            if chunk.len() > MAX_METRICS_BYTES - bytes.len() {
+                return Err(MetricsStatus::InvalidSample);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let receipt = self.clock.now_ms();
+        let text = std::str::from_utf8(&bytes).map_err(|_| MetricsStatus::InvalidSample)?;
+        Ok((metrics::parse(text), receipt))
+    }
+
+    /// Fetch each HTTP origin once, then join its engine/model series to the
+    /// unique incarnation owning each slot. Input order is preserved.
     pub async fn collect(
         &mut self,
         targets: &[EngineTarget],
         metrics_bases: &BTreeMap<String, String>,
-        profile: Option<&EngineLimits>,
     ) -> Vec<EngineTelemetry> {
-        let workers: BTreeSet<_> = targets
-            .iter()
-            .map(|t| t.base_url.trim_end_matches('/').to_owned())
-            .collect();
-        let endpoints: BTreeSet<_> = workers
-            .iter()
-            .filter_map(|b| metrics_base(b, metrics_bases).map(str::to_owned))
-            .collect();
-        let transport = &self.transport;
+        let mut origins = BTreeMap::new();
+        for target in targets {
+            let worker = target.base_url.trim_end_matches('/');
+            origins
+                .entry(worker.to_owned())
+                .or_insert_with(|| metrics_base(worker, metrics_bases));
+        }
+        let endpoints: BTreeSet<_> = origins.values().flatten().cloned().collect();
+        let collector = &*self;
         let scrapes = stream::iter(endpoints)
             .map(|endpoint| async move {
-                let url = format!("{endpoint}/metrics");
-                let result = match transport.get(&url, MAX_METRICS_BYTES).await {
-                    Ok((bytes, ms)) => std::str::from_utf8(&bytes)
-                        .map(|text| (metrics::parse(text), ms))
-                        .map_err(|_| MetricsStatus::InvalidSample),
-                    Err(ProbeStatus::InvalidResponse) => Err(MetricsStatus::InvalidSample),
-                    Err(_) => Err(MetricsStatus::Unavailable),
-                };
-                (endpoint, result)
+                let reading = collector.scrape(&endpoint).await;
+                (endpoint, reading)
             })
             .buffer_unordered(MAX_CONCURRENT_ENDPOINTS)
-            .collect::<BTreeMap<_, _>>();
-        let probes = stream::iter(workers)
-            .map(|base| async move {
-                let capabilities = probes::capabilities(transport, &base).await;
-                (base, capabilities)
-            })
-            .buffer_unordered(MAX_CONCURRENT_ENDPOINTS)
-            .collect::<BTreeMap<_, _>>();
-        let (scrapes, probes) = tokio::join!(scrapes, probes);
+            .collect::<BTreeMap<_, _>>()
+            .await;
         // An exporter can represent multiple ranks. One labeled series cannot
         // stand for two different workers or incarnations, even if both
-        // mappings point at that exporter. Multiple scopes can share one target.
+        // mappings point at that exporter.
         let mut owners = BTreeMap::new();
         for target in targets {
             let worker = target.base_url.trim_end_matches('/');
-            if let Some(endpoint) = metrics_base(worker, metrics_bases) {
+            if let Some(endpoint) = origins[worker].as_deref() {
                 let key = (endpoint, target.rank, target.model.as_str());
                 let owner = Some((worker, target.incarnation.as_str()));
                 let prior = owners.entry(key).or_insert(owner);
@@ -119,97 +148,65 @@ impl WorkerCollector {
             }
         }
         let previous = std::mem::take(&mut self.previous);
+        let mut observe = |target: &EngineTarget| {
+            let worker = target.base_url.trim_end_matches('/');
+            let ep = origins[worker]
+                .as_deref()
+                .ok_or(MetricsStatus::NoMetricsMapping)?;
+            if owners[&(ep, target.rank, target.model.as_str())].is_none() {
+                return Err(MetricsStatus::AmbiguousTarget);
+            }
+            let (scrape, ms) = scrapes[ep].as_ref().map_err(|status| *status)?;
+            let sample = scrape
+                .samples
+                .get(&target.rank)
+                .and_then(|r| r.get(&target.model))
+                .ok_or(MetricsStatus::MissingRankOrModel)?
+                .as_ref()
+                .map_err(|_| MetricsStatus::InvalidSample)?;
+            let mut facts = EngineTelemetry {
+                observed_at_ms: Some(*ms),
+                process_started: scrape.process_started,
+                metrics_status: MetricsStatus::Observed,
+                interval_status: IntervalStatus::Baseline,
+                running: sample.running,
+                waiting_total: sample.waiting,
+                waiting_capacity: sample.capacity,
+                kv_used_fraction: sample.kv_usage,
+                ..Default::default()
+            };
+            if let Some(prev) = previous.get(target).filter(|prev| {
+                prev.received_ms < *ms
+                    && prev.metrics_base == ep
+                    && prev.process_started == scrape.process_started
+            }) {
+                if sample
+                    .interval(&prev.sample, &mut facts, prev.received_ms)
+                    .is_err()
+                {
+                    facts.interval_status = IntervalStatus::ResetOrInconsistent;
+                }
+            }
+            self.previous.insert(
+                target.clone(),
+                Baseline {
+                    received_ms: *ms,
+                    metrics_base: ep.to_owned(),
+                    process_started: scrape.process_started,
+                    sample: sample.clone(),
+                },
+            );
+            Ok(facts)
+        };
         targets
             .iter()
             .map(|target| {
-                let base = target.base_url.trim_end_matches('/');
-                let mut facts = probes[base].project(target);
-                let endpoint = metrics_base(base, metrics_bases);
-                facts.metrics_status = match endpoint
-                    .and_then(|ep| scrapes.get(ep).map(|r| (ep, r)))
-                {
-                    None => MetricsStatus::NoMetricsMapping,
-                    Some((_, Err(error))) => *error,
-                    Some((ep, Ok(_)))
-                        if owners[&(ep, target.rank, target.model.as_str())].is_none() =>
-                    {
-                        MetricsStatus::AmbiguousTarget
-                    }
-                    Some((ep, Ok((scrape, ms)))) => {
-                        match Self::engine_sample(target, scrape, *ms, &mut facts) {
-                            Err(status) => status,
-                            Ok(sample) => {
-                                facts.observed_at_ms = Some(*ms);
-                                facts.interval_status = IntervalStatus::Baseline;
-                                facts.running = sample.running;
-                                facts.waiting_total = sample.waiting;
-                                facts.waiting_capacity = sample.capacity;
-                                facts.kv_used_fraction = sample.kv_usage;
-                                if let Some(prev) = previous.get(target).filter(|prev| {
-                                    prev.received_ms < *ms
-                                        && prev.metrics_base == ep
-                                        && prev.server_instance_id == facts.server_instance_id
-                                        && prev.process_started == scrape.process_started
-                                }) {
-                                    // A reset or inconsistent delta invalidates every aligned counter.
-                                    if sample
-                                        .interval(&prev.sample, &mut facts, prev.received_ms)
-                                        .is_err()
-                                    {
-                                        facts.interval_status = IntervalStatus::ResetOrInconsistent;
-                                    }
-                                }
-                                self.previous.insert(
-                                    target.clone(),
-                                    Baseline {
-                                        received_ms: *ms,
-                                        metrics_base: ep.to_owned(),
-                                        server_instance_id: facts.server_instance_id.clone(),
-                                        process_started: scrape.process_started.clone(),
-                                        sample: sample.clone(),
-                                    },
-                                );
-                                MetricsStatus::Observed
-                            }
-                        }
-                    }
-                };
-                if let Some(profile) = profile {
-                    facts.apply_profile(profile);
-                } else {
-                    facts.refresh_revision();
-                }
-                facts
+                observe(target).unwrap_or_else(|metrics_status| EngineTelemetry {
+                    metrics_status,
+                    ..Default::default()
+                })
             })
             .collect()
-    }
-
-    fn engine_sample<'a>(
-        target: &EngineTarget,
-        scrape: &'a Scrape,
-        receipt_ms: u64,
-        facts: &mut EngineTelemetry,
-    ) -> Result<&'a Sample, MetricsStatus> {
-        if facts.model_eligible == Some(false) {
-            return Err(MetricsStatus::MissingRankOrModel);
-        }
-        let sample = scrape
-            .samples
-            .get(&target.rank)
-            .and_then(|models| models.get(&target.model));
-        // CacheConfig has no model label. Bind it only if independent evidence
-        // ties this address to the requested model.
-        if (facts.model_eligible == Some(true) || sample.is_some())
-            && facts.limits.max_kv_tokens.is_none()
-        {
-            facts.limits.max_kv_tokens = scrape
-                .cache_limit(target.rank, &target.model)
-                .map(|v| v.received(receipt_ms));
-        }
-        sample
-            .ok_or(MetricsStatus::MissingRankOrModel)?
-            .as_ref()
-            .map_err(|_| MetricsStatus::InvalidSample)
     }
 }
 

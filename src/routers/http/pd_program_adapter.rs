@@ -39,6 +39,8 @@ pub(super) struct PdProgramRuntime {
     pub worker_registry: Arc<WorkerRegistry>,
     pub discovery: bool,
     estimator: Arc<MomentumTokenEstimator>,
+    // Pool keys hash credentials and model together. Keep model eligibility for background re-admission.
+    pool_models: Arc<Mutex<HashMap<String, Arc<str>>>>,
     prefill_gates: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
     prefill_limit: usize,
     queue_timeout: Duration,
@@ -193,18 +195,34 @@ impl PdProgramRuntime {
         };
         let prefill_gates = Arc::new(Mutex::new(HashMap::<String, Arc<Semaphore>>::new()));
         let observer_gates = prefill_gates.clone();
+        let pool_models = Arc::new(Mutex::new(HashMap::<String, Arc<str>>::new()));
+        let observed_models = pool_models.clone();
         let prefill_limit = config.pd.max_prefill_requests_per_target;
         let observer = tokio::spawn(async move {
             let mut interval = tokio::time::interval(observation_scheduler.metrics_interval());
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                let targets = decode_targets(&workers, &services, discovery, dp_size);
+                let targets = decode_targets(&workers, &services, discovery, dp_size, None);
                 if let Some(warm_remote) = &observer_warm_remote {
                     warm_remote.retain_sources(&targets);
                 }
                 for pool in observation_scheduler.model_pools() {
-                    observation_scheduler.sync_targets(&pool, &targets);
+                    let model = observed_models.lock().get(&pool).cloned();
+                    if let Some(model) = model {
+                        let eligible = targets
+                            .iter()
+                            .filter(|target| {
+                                workers.get_by_url(&target.id).is_some_and(|w| {
+                                    super::pd_router::model_eligible(w.as_ref(), Some(&model))
+                                })
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        observation_scheduler.sync_target_snapshot(&pool, eligible.into());
+                    } else {
+                        observation_scheduler.sync_targets(&pool, &targets);
+                    }
                 }
                 let epoch = observation_scheduler.begin_observation(&targets);
                 let (observations, failures) = provider.observe(&targets).await;
@@ -241,6 +259,7 @@ impl PdProgramRuntime {
             discovery,
             estimator: Arc::new(MomentumTokenEstimator::default()),
             prefill_gates,
+            pool_models,
             prefill_limit: config.pd.max_prefill_requests_per_target,
             queue_timeout: Duration::from_secs_f64(config.queue_timeout_seconds),
             observer,
@@ -283,6 +302,16 @@ impl PdProgramRuntime {
             self.estimator
                 .estimate(TokenEstimateScope::new(&pool, path), &input)
         };
+        if let Some(model) = request
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|_| !self.discovery)
+        {
+            self.pool_models
+                .lock()
+                .entry(pool)
+                .or_insert_with(|| Arc::from(model));
+        }
         let default_output = self.scheduler.config.progress_ttl.decode_buffer_tokens;
         reserve_output_budget(&mut identity, request, path, default_output);
         let dispatch = self
@@ -300,6 +329,23 @@ impl PdProgramRuntime {
             self.estimator.clone(),
             calibration,
         )))
+    }
+
+    pub(super) fn workers_are_live(
+        &self,
+        p: &Arc<dyn Worker>,
+        d: &Arc<dyn Worker>,
+        model: Option<&str>,
+    ) -> bool {
+        [p, d].into_iter().all(|selected| {
+            self.worker_registry
+                .get_by_url(selected.url())
+                .is_some_and(|current| {
+                    Arc::ptr_eq(&current, selected)
+                        && current.is_available()
+                        && super::pd_router::model_eligible(current.as_ref(), model)
+                })
+        })
     }
 
     pub async fn reserve_prefill(
@@ -447,14 +493,12 @@ pub(super) fn model_pool(headers: Option<&HeaderMap>, request: &Value) -> String
         .and_then(|h| h.get(axum::http::header::AUTHORIZATION))
         .map(|v| v.as_bytes())
         .unwrap_or_default();
-    let model = request
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or("default");
+    let model = request.get("model").and_then(Value::as_str);
     let mut digest = Sha256::new();
     digest.update((principal.len() as u64).to_le_bytes());
     digest.update(principal);
-    digest.update(model.as_bytes());
+    // No valid UTF-8 model id can collide with the unrestricted, model-less pool.
+    digest.update(model.map(str::as_bytes).unwrap_or(&[0xff]));
     format!("pd:{:x}", digest.finalize())
 }
 
@@ -574,12 +618,14 @@ fn decode_instance_size(reported_dp: Option<usize>, configured_dp: usize) -> usi
     reported_dp.unwrap_or(configured_dp).max(1)
 }
 
-fn decode_targets(
+pub(super) fn decode_targets(
     workers: &WorkerRegistry,
     services: &ServiceRegistry,
     discovery: bool,
     dp_size: usize,
+    model: Option<&str>,
 ) -> Vec<ProgramTarget> {
+    // ZMQ registrations advertise addresses and DP widths without model identity.
     if discovery {
         discovered_decode_instances(services, dp_size)
             .iter()
@@ -589,7 +635,7 @@ fn decode_targets(
         workers
             .get_decode_workers()
             .iter()
-            .filter(|w| w.is_available())
+            .filter(|w| w.is_available() && super::pd_router::model_eligible(w.as_ref(), model))
             .map(worker_target)
             .collect()
     }

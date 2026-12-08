@@ -5,10 +5,10 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use serde_json::Value;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PromptMeasure {
     Tokens(usize),
-    Bytes(usize),
+    PureText,
     Unknown,
 }
 
@@ -28,18 +28,17 @@ fn token_count(value: &Value) -> Option<usize> {
     }
 }
 
-fn content_bytes(content: &Value) -> Option<usize> {
-    if let Some(s) = content.as_str() {
-        return Some(s.len());
-    }
-    content
-        .as_array()?
-        .iter()
-        .map(|part| match part.get("type")?.as_str()? {
-            "text" | "input_text" | "output_text" => Some(part.get("text")?.as_str()?.len()),
-            _ => None,
+fn pure_text_content(content: &Value) -> bool {
+    content.is_string()
+        || content.as_array().is_some_and(|parts| {
+            !parts.is_empty()
+                && parts.iter().all(|part| {
+                    matches!(
+                        part.get("type").and_then(Value::as_str),
+                        Some("text" | "input_text" | "output_text")
+                    ) && part.get("text").is_some_and(Value::is_string)
+                })
         })
-        .sum()
 }
 
 pub(crate) fn prompt_measure(request: &Value) -> PromptMeasure {
@@ -53,31 +52,32 @@ pub(crate) fn prompt_measure(request: &Value) -> PromptMeasure {
             return PromptMeasure::Tokens(count);
         }
     }
-    let bytes = if let Some(prompt) = request.get("prompt").or_else(|| request.get("text")) {
-        prompt.as_str().map(str::len).or_else(|| {
-            prompt
+    // A batch can create several backend completions per logical P-send.
+    // Only single pure-text requests share the estimator's finished-request denominator.
+    let text = if let Some(prompt) = request.get("prompt").or_else(|| request.get("text")) {
+        prompt.is_string()
+            || prompt
                 .as_array()
-                .filter(|batch| !batch.is_empty())?
-                .iter()
-                .map(|s| s.as_str().map(str::len))
-                .sum()
-        })
-    } else if let Some(input) = request.get("input").and_then(Value::as_str) {
-        Some(input.len())
+                .is_some_and(|p| p.len() == 1 && p[0].is_string())
+    } else if request.get("input").is_some_and(Value::is_string) {
+        true
     } else {
         request
             .get("messages")
             .or_else(|| request.get("input"))
             .and_then(Value::as_array)
-            .filter(|messages| !messages.is_empty())
-            .and_then(|messages| {
-                messages
-                    .iter()
-                    .map(|message| content_bytes(message.get("content")?))
-                    .sum()
+            .is_some_and(|messages| {
+                !messages.is_empty()
+                    && messages
+                        .iter()
+                        .all(|m| m.get("content").is_some_and(pure_text_content))
             })
     };
-    bytes.map_or(PromptMeasure::Unknown, PromptMeasure::Bytes)
+    if text {
+        PromptMeasure::PureText
+    } else {
+        PromptMeasure::Unknown
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,13 +263,13 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn prompt_accounting_uses_ids_or_utf8_without_serialization() {
+    fn prompt_accounting_separates_exact_tokens_and_single_text_requests() {
         for (prompt, expected) in [
             (json!({"prompt":[[1, 2], [3]]}), PromptMeasure::Tokens(3)),
-            (json!({"prompt":["雪", "a"]}), PromptMeasure::Bytes(4)),
+            (json!({"prompt":["雪", "a"]}), PromptMeasure::Unknown),
             (
                 json!({"messages":[{"role":"user","content":[{"type":"text","text":"雪"}]}]}),
-                PromptMeasure::Bytes(3),
+                PromptMeasure::PureText,
             ),
             (
                 json!({"messages":[{"content":[{"type":"image_url","image_url":"secret"}]}]}),

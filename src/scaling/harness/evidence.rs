@@ -1,362 +1,216 @@
-use crate::scaling::contract::{
-    BlockReason, ByRole, EngineTelemetry, IntervalStatus, Lifecycle, LimitSource, MetricsStatus,
-    Role, ScopePolicy, Snapshot, UnitWindow,
-};
+use crate::scaling::contract::*;
 
-#[derive(Default, Clone, Copy)]
-struct Pool {
-    observed: u32,
-    ready: u32,
-    partial: bool,
-    rollout: bool,
-    slots: usize,
-    positive_work_until: u64,
-    growth_until: u64,
-    gauges: Receipts,
-    kv: Receipts,
-    busy: bool,
-    capacity_wait: bool,
-    full_kv: bool,
-    capacity_denied: bool,
-    reserved: bool,
+pub(super) fn fresh(stamp: u64, end: u64, max_age: u64) -> bool {
+    stamp <= end && end < stamp.saturating_add(max_age)
 }
 
-// All-rank evidence expires with the first required receipt. A positive worker signal
-// for growth has a different lifetime from its minimum-coverage quorum.
-#[derive(Default, Clone, Copy)]
-struct Receipts {
-    count: usize,
-    earliest_expiry: Option<u64>,
-}
-
-impl Receipts {
-    fn add(&mut self, expiry: u64) {
-        self.count += 1;
-        self.earliest_expiry = Some(self.earliest_expiry.unwrap_or(expiry).min(expiry));
-    }
-
-    fn complete_until(&self, expected: usize) -> u64 {
-        if self.count == expected {
-            self.earliest_expiry.unwrap_or(0)
-        } else {
-            0
+impl Snapshot {
+    pub(crate) fn membership_stamp(&self, policy: &ScopePolicy, now: u64) -> Option<u64> {
+        let valid = |at| at <= self.end_ms && fresh(at, now, policy.observations.max_source_age_ms);
+        let router = self.membership_observed_at_ms.filter(|at| valid(*at))?;
+        if !self.pod_source.configured {
+            return Some(router);
         }
+        self.pod_source
+            .observed_at_ms
+            .filter(|at| self.pod_source.synced && valid(*at))
+            .map(|pod| pod.min(router))
     }
 }
 
-impl Pool {
-    fn account_unit(
-        &mut self,
-        unit: &UnitWindow,
-        min_width: usize,
-        until: impl Fn(Option<u64>) -> Option<u64>,
-        demand_receipts: &mut Vec<u64>,
-    ) {
-        self.observed += 1;
-        // Reconciliation emits one ordered slot for every expected rank, including missing ones.
-        let width = min_width.max(unit.engines.len());
-        self.slots += width;
-        let complete_layout = unit.engines.len() == width
-            && unit.engines.iter().enumerate().all(|(i, e)| i == e.rank);
-        if !complete_layout {
-            self.partial = true;
-            return;
-        }
-        let mut routable = 0;
-        for engine in &unit.engines {
-            match engine.lifecycle {
-                Lifecycle::Routable if engine.telemetry.model_eligible != Some(false) => {
-                    routable += 1;
-                    let t = &engine.telemetry;
-                    if let Some(expiry) = until(t.observed_at_ms)
-                        .filter(|_| t.metrics_status == MetricsStatus::Observed)
-                    {
-                        self.account_sample(t, unit.role, expiry, &until, demand_receipts);
-                    }
+/// The membership join emits every expected rank, including missing slots.
+#[derive(Default)]
+pub(crate) struct Pool<'a> {
+    pub inventory: u32,
+    pub routable: u32,
+    pub slots: usize,
+    pub samples: Vec<&'a EngineTelemetry>,
+    pub homogeneous: bool,
+    pub fenced: bool,
+    pub oldest_ms: u64,
+    positive_activity: bool,
+    start_ms: u64,
+    end_ms: u64,
+    max_age_ms: u64,
+}
+
+impl<'a> Pool<'a> {
+    pub(crate) fn both(view: &'a Snapshot, policy: &ScopePolicy) -> ByRole<Self> {
+        ByRole::from_fn(|role| Self::read(view, policy, role))
+    }
+
+    fn read(view: &'a Snapshot, policy: &ScopePolicy, role: Role) -> Self {
+        let mut pool = Self {
+            start_ms: view.start_ms,
+            homogeneous: true,
+            fenced: true,
+            oldest_ms: view.end_ms,
+            end_ms: view.end_ms,
+            max_age_ms: policy.observations.max_source_age_ms,
+            ..Default::default()
+        };
+        let min_width = policy.binding.dp_size.get(role).get() as usize;
+        let mut first_width = None;
+        for unit in view.units.iter().filter(|u| u.role == role) {
+            pool.inventory += 1;
+            let width = unit.engines.len();
+            pool.homogeneous &= *first_width.get_or_insert(width) == width;
+            pool.slots += width.max(min_width);
+            pool.routable += u32::from(
+                width >= min_width
+                    && unit
+                        .engines
+                        .iter()
+                        .enumerate()
+                        .all(|(rank, e)| e.rank == rank && e.lifecycle == Lifecycle::Routable),
+            );
+            for engine in &unit.engines {
+                let t = &engine.telemetry;
+                let Some(at) = t
+                    .observed_at_ms
+                    .filter(|&ms| fresh(ms, view.end_ms, pool.max_age_ms))
+                else {
+                    continue;
+                };
+                if engine.lifecycle != Lifecycle::Routable
+                    || t.metrics_status != MetricsStatus::Observed
+                {
+                    continue;
                 }
-                Lifecycle::Pending | Lifecycle::Starting | Lifecycle::Draining => {
-                    self.rollout = true
+                pool.fenced &= t.process_started.is_some()
+                    || (view.pod_source.synced && view.pod_source.configured);
+                pool.oldest_ms = pool.oldest_ms.min(at);
+                if let Some(start) = pool.interval_start(t) {
+                    pool.oldest_ms = pool.oldest_ms.min(start);
+                    let measured_tokens = t.token_deltas.as_ref().and_then(|d| match role {
+                        Role::Prefill => d.local_compute(),
+                        Role::Decode => d.generation_delta,
+                    });
+                    let timed_outputs = role == Role::Decode
+                        && t.native_itl
+                            .as_ref()
+                            .is_some_and(|h| h.counts.iter().any(|&count| count > 0));
+                    pool.positive_activity |= measured_tokens.unwrap_or(0) > 0 || timed_outputs;
                 }
-                _ => self.partial = true,
+                pool.positive_activity |= [t.running, t.waiting_total, t.waiting_capacity]
+                    .into_iter()
+                    .flatten()
+                    .any(|n| n > 0)
+                    || t.kv_used_fraction.unwrap_or(0.0) > 0.0;
+                pool.samples.push(t);
             }
         }
-        if routable == width {
-            self.ready += 1;
-        } else if routable > 0 {
-            self.partial = true;
-        }
+        pool
     }
 
-    fn account_sample(
-        &mut self,
-        t: &EngineTelemetry,
-        role: Role,
-        expiry: u64,
-        until: &impl Fn(Option<u64>) -> Option<u64>,
-        demand_receipts: &mut Vec<u64>,
-    ) {
-        let work = t
-            .token_deltas
-            .as_ref()
-            .and_then(|d| match role {
+    pub(crate) fn interval_start(&self, t: &EngineTelemetry) -> Option<u64> {
+        let end = t.observed_at_ms?;
+        t.interval_start_ms.filter(|&start| {
+            t.interval_status == IntervalStatus::Observed
+                && start <= self.start_ms
+                && self.start_ms < end
+                && fresh(start, self.end_ms, self.max_age_ms)
+        })
+    }
+
+    pub(crate) fn sum(&self, value: impl Fn(&EngineTelemetry) -> Option<f64>) -> Option<f64> {
+        if self.slots == 0 || self.samples.len() != self.slots {
+            return None;
+        }
+        self.samples.iter().map(|t| value(t)).sum()
+    }
+
+    pub(crate) fn rate(&self, counter: impl Fn(&TokenDeltas) -> Option<u64>) -> Option<f64> {
+        self.sum(|t| {
+            let elapsed_ms = t.observed_at_ms? - self.interval_start(t)?;
+            Some(counter(t.token_deltas.as_ref()?)? as f64 * 1000.0 / elapsed_ms as f64)
+        })
+    }
+
+    pub(crate) fn itl(&self, quantile: f64, min_samples: u64) -> Option<f64> {
+        if self.samples.len() != self.slots {
+            return None;
+        }
+        let histograms = self
+            .samples
+            .iter()
+            .map(|t| {
+                self.interval_start(t)?;
+                t.native_itl.as_ref()
+            })
+            .collect::<Option<Vec<_>>>()?;
+        NativeHistogram::pooled_quantile(histograms, quantile, min_samples)
+    }
+
+    pub(crate) fn clear_queues(&self) -> bool {
+        self.sum(|t| {
+            t.running?;
+            Some(t.waiting_capacity.unwrap_or(t.waiting_total?) as f64)
+        }) == Some(0.0)
+    }
+
+    pub(crate) fn idle(&self, role: Role) -> bool {
+        self.inventory == self.routable
+            && self.clear_queues()
+            && self.sum(|t| Some(t.running? as f64 + t.waiting_total? as f64)) == Some(0.0)
+            && self.rate(|d| match role {
                 Role::Prefill => d.prompt_total_delta,
                 Role::Decode => d.generation_delta,
-            })
-            .filter(|_| t.interval_status == IntervalStatus::Observed)
-            .zip(until(t.interval_start_ms));
-        if t.running.is_some() || t.waiting_total.is_some() || t.waiting_capacity.is_some() {
-            demand_receipts.push(expiry);
-        } else if let Some((_, work_expiry)) = work {
-            demand_receipts.push(work_expiry.min(expiry));
-        }
-        let busy = t.running.unwrap_or(0) > 0 || t.waiting_total.unwrap_or(0) > 0;
-        self.busy |= busy;
-        if busy || t.waiting_capacity.unwrap_or(0) > 0 {
-            self.positive_work_until = self.positive_work_until.max(expiry);
-        } else if let Some((_, work_expiry)) = work.filter(|(tokens, _)| *tokens > 0) {
-            self.positive_work_until = self.positive_work_until.max(work_expiry.min(expiry));
-        }
-        if t.running.is_some() && t.waiting_total.is_some() {
-            self.gauges.add(expiry);
-        }
-        self.capacity_wait |= t.waiting_capacity.or(t.waiting_total).unwrap_or(0) > 0;
+            }) == Some(0.0)
+    }
 
-        let usage = t
-            .kv_used_fraction
-            .filter(|fraction| (0.0..=1.0).contains(fraction));
-        if let Some((fraction, limit)) = usage.zip(t.limits.max_kv_tokens) {
-            let limit_expiry = match limit.source {
-                LimitSource::Profile => Some(expiry),
-                _ => until(limit.observed_at_ms),
-            };
-            if let Some(limit_expiry) = limit_expiry {
-                self.kv.add(expiry.min(limit_expiry));
-                self.full_kv |= fraction == 1.0;
+    pub(super) fn growth_evidence(
+        &self,
+        view: &Snapshot,
+        policy: &ScopePolicy,
+        role: Role,
+    ) -> bool {
+        let ingress = &view.ingress;
+        let attributed = match role {
+            Role::Prefill => {
+                ingress.prefill_offers.requests() > 0 || ingress.outcomes.capacity_prefill > 0
             }
-        }
-    }
-
-    fn worker_demand_until(&self, min_coverage: f64, receipts: &mut [u64]) -> u64 {
-        if self.slots == 0 || self.positive_work_until == 0 {
-            return 0;
-        }
-        // Compare the actual fraction at the integer boundary: e.g. 0.07 * 100
-        // rounds above seven although 7 / 100 satisfies a 7% coverage policy.
-        let floor = (min_coverage * self.slots as f64) as usize;
-        let required = floor + usize::from((floor as f64 / self.slots as f64) < min_coverage);
-        if required == 0 || required > receipts.len() {
-            return 0;
-        }
-        let (_, quorum_expiry, _) = receipts.select_nth_unstable_by(required - 1, |a, b| b.cmp(a));
-        self.positive_work_until.min(*quorum_expiry)
-    }
-
-    fn idle(&self) -> bool {
-        self.observed != 0
-            && self.ready == self.observed
-            && self.gauges.complete_until(self.slots) != 0
-            && !self.busy
-            && !self.capacity_wait
-            && !self.reserved
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Evidence {
-    now: u64,
-    pools: ByRole<Pool>,
-    membership_until: u64,
-    ingress_until: u64,
-    activity_until: u64,
-    router_empty: bool,
-}
-
-impl Evidence {
-    pub(super) fn from_snapshot(snapshot: &Snapshot, policy: &ScopePolicy, now: u64) -> Self {
-        let observations = &policy.observations;
-        let until = |receipt: Option<u64>| {
-            let stamp = receipt?;
-            let expiry = stamp
-                .saturating_add(observations.max_source_age_ms)
-                .saturating_add(1);
-            (stamp <= snapshot.end_ms && snapshot.end_ms <= now && now < expiry).then_some(expiry)
+            Role::Decode => ingress.outcomes.capacity_decode > 0,
         };
-        let pods = &snapshot.pod_source;
-        let mut membership_until = until(snapshot.membership_observed_at_ms).unwrap_or(0);
-        if pods.configured || pods.observed_at_ms.is_some() {
-            let pod_until = until(pods.observed_at_ms)
-                .filter(|_| pods.synced)
-                .unwrap_or(0);
-            membership_until = membership_until.min(pod_until);
-        }
-        let ingress = &snapshot.ingress;
-        let ended = ingress.outcomes.total();
-        let live = ingress
-            .live_start
-            .checked_add(ingress.arrivals)
-            .and_then(|n| n.checked_sub(ended));
-        let ingress_until = until(
-            snapshot
-                .ingress_observed_at_ms
-                .filter(|&stamp| stamp > snapshot.start_ms),
-        )
-        .filter(|_| live.is_some())
-        .unwrap_or(0);
-        // A queue gauge is sampled at the cut. A historical arrival/rejection could have
-        // happened anywhere in its window, including just after its left edge.
-        let history_until = ingress_until.min(until(Some(snapshot.start_ms)).unwrap_or(0));
-        let activity_until = if live.is_some_and(|n| n > 0) {
-            ingress_until
-        } else if ingress.arrivals > 0 || ended > 0 {
-            history_until
-        } else {
-            0
-        };
-        let router_empty = live == Some(0)
-            && ingress.queued_now == 0
-            && ingress.overdue_first_output_now == 0
-            && ingress.overdue_output_gap_now == 0
-            && ingress.stage_reservations_now == ByRole::default();
-        let mut pools = ByRole::<Pool>::default();
-        let mut receipts = ByRole::<Vec<u64>>::default();
-        for unit in &snapshot.units {
-            pools.get_mut(unit.role).account_unit(
-                unit,
-                policy.binding.dp_size.get(unit.role).get() as usize,
-                until,
-                receipts.get_mut(unit.role),
-            );
-        }
-        for role in [Role::Prefill, Role::Decode] {
-            let pool = pools.get_mut(role);
-            pool.reserved = *ingress.stage_reservations_now.get(role) > 0;
-            pool.capacity_denied = match role {
-                Role::Prefill => ingress.outcomes.capacity_prefill > 0,
-                Role::Decode => ingress.outcomes.capacity_decode > 0,
-            };
-            let mut router_until = activity_until;
-            let (bins, overdue) = match role {
-                Role::Prefill => (&ingress.first_output, ingress.overdue_first_output_now),
-                Role::Decode => (&ingress.output_gap, ingress.overdue_output_gap_now),
-            };
-            if pool.reserved || ingress.queued_now > 0 || overdue > 0 {
-                router_until = ingress_until;
-            } else if pool.capacity_denied
-                || ingress.outcomes.capacity_unattributed > 0
-                || (bins.sample_count() >= observations.min_samples && bins.over() > 0)
-            {
-                router_until = router_until.max(history_until);
-            }
-            pool.growth_until = router_until
-                .max(pool.worker_demand_until(observations.min_coverage, receipts.get_mut(role)));
-        }
-        Self {
-            now,
-            pools,
-            membership_until,
-            ingress_until,
-            activity_until,
-            router_empty,
-        }
-    }
-
-    /// All worker quorums and coverage deadlines are fixed by this immutable window.
-    pub(super) fn at(mut self, now: u64) -> Self {
-        self.now = now;
-        self
-    }
-
-    pub(super) fn membership_fresh(&self) -> bool {
-        self.now < self.membership_until
-    }
-
-    pub(super) fn ready(&self) -> ByRole<u32> {
-        ByRole {
-            prefill: self.pools.prefill.ready,
-            decode: self.pools.decode.ready,
-        }
-    }
-
-    pub(super) fn observed(&self) -> ByRole<u32> {
-        ByRole {
-            prefill: self.pools.prefill.observed,
-            decode: self.pools.decode.observed,
-        }
-    }
-
-    pub(super) fn unsettled(&self, role: Role) -> bool {
-        self.pools.get(role).rollout
-    }
-
-    pub(super) fn gate(&self, role: Role, growing: bool) -> Result<(), BlockReason> {
-        self.action_expiry(role, growing).map(|_| ())
-    }
-
-    /// Half-open expiry of all receipts backing a passing action. A lease cannot
-    /// outlive its evidence even when the next collector tick never arrives.
-    pub(super) fn valid_until(&self, role: Role, growing: bool) -> u64 {
-        self.action_expiry(role, growing).unwrap_or(0)
-    }
-
-    fn action_expiry(&self, role: Role, growing: bool) -> Result<u64, BlockReason> {
-        use BlockReason::*;
-        if !self.membership_fresh() {
-            return Err(StaleMembership);
-        }
-        let pool = self.pools.get(role);
-        if growing {
-            if self.now < pool.growth_until {
-                return Ok(self.membership_until.min(pool.growth_until));
-            }
-            return Err(if self.now >= self.ingress_until {
-                StaleIngress
-            } else {
-                InsufficientDemand(role)
-            });
-        }
-        if pool.partial {
-            return Err(PartialUnit(role));
-        }
-        if pool.rollout {
-            return Err(RolloutInFlight(role));
-        }
-        if self.now >= self.ingress_until {
-            return Err(StaleIngress);
-        }
-        let gauges_until = pool.gauges.complete_until(pool.slots);
-        if pool.ready == 0 || self.now >= gauges_until {
-            return Err(IncompleteTelemetry(role));
-        }
-        let mut expiry = self
-            .membership_until
-            .min(self.ingress_until)
-            .min(gauges_until);
-        if self.now >= self.activity_until {
-            if self.router_empty && self.pools.prefill.idle() && self.pools.decode.idle() {
-                for peer in [&self.pools.prefill, &self.pools.decode] {
-                    expiry = expiry.min(peer.gauges.complete_until(peer.slots));
-                }
-                return (self.now < expiry).then_some(expiry).ok_or(IdleUnconfirmed);
-            }
-            return Err(IdleUnconfirmed);
-        }
-        if pool.capacity_wait || pool.capacity_denied {
-            return Err(InsufficientHeadroom(role));
-        }
-        if role == Role::Decode && (pool.busy || pool.reserved) {
-            let kv_until = pool.kv.complete_until(pool.slots);
-            if self.now >= kv_until {
-                return Err(IncompleteTelemetry(role));
-            }
-            if pool.full_kv {
-                return Err(InsufficientHeadroom(role));
-            }
-            expiry = expiry.min(kv_until);
-        }
-        Ok(expiry.min(self.activity_until))
+        attributed
+            || (self.positive_activity
+                && self.samples.len() as f64 / self.slots as f64
+                    >= policy.observations.min_coverage)
     }
 }
+pub(crate) fn idle(view: &Snapshot, pools: &ByRole<Pool<'_>>) -> bool {
+    let ingress = &view.ingress;
+    ingress.live_start == 0
+        && ingress.arrivals == 0
+        && ingress.outcomes.total() == 0
+        && ingress.queued_now == 0
+        && ingress.stage_reservations_now == ByRole::default()
+        && pools.prefill.idle(Role::Prefill)
+        && pools.decode.idle(Role::Decode)
+}
 
-#[cfg(all(test, feature = "cpu", feature = "ready"))]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod tests;
+pub(super) fn can_drain(view: &Snapshot, pools: &ByRole<Pool<'_>>) -> bool {
+    let ingress = &view.ingress;
+    let active_decode: u64 = view
+        .reservations
+        .iter()
+        .map(|r| r.load.active_decode_requests as u64)
+        .sum();
+    !view.unattributed_capacity_pressure
+        && ingress.queued_now == 0
+        && ingress.overdue_first_output_now == 0
+        && ingress.overdue_output_gap_now == 0
+        && ingress.outcomes.capacity_prefill == 0
+        && ingress.outcomes.capacity_decode == 0
+        && ingress.outcomes.capacity_unattributed == 0
+        && ingress.stage_reservations_now.prefill == 0
+        && ingress.stage_reservations_now.decode <= active_decode
+        && view
+            .reservations
+            .iter()
+            .all(|r| r.load.pending_decode_requests == 0 && r.load.prefill_requests == 0)
+        && [Role::Prefill, Role::Decode].into_iter().all(|r| {
+            let p = pools.get(r);
+            p.inventory == p.routable && p.clear_queues()
+        })
+}

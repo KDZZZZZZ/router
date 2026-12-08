@@ -22,13 +22,15 @@ use crate::{
         contract::{ScalingConfig, SystemClock},
         ScalingRuntime,
     },
-    service_discovery::{start_service_discovery, ServiceDiscoveryConfig},
+    service_discovery::{
+        start_service_discovery_with_handle, DiscoveryHandle, ServiceDiscoveryConfig,
+    },
 };
 use axum::{
     extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{delete, get, post, put},
+    routing::{delete, get, post},
     serve,
     serve::{Listener, ListenerExt},
     Json, Router,
@@ -57,6 +59,7 @@ pub struct AppContext {
     pub rate_limiter: Arc<TokenBucket>,
     pub worker_registry: Arc<WorkerRegistry>,
     pub policy_registry: Arc<PolicyRegistry>,
+    pub discovery: Option<DiscoveryHandle>,
     pub router_manager: Option<Arc<RouterManager>>,
     pub response_storage: SharedResponseStorage,
     pub api_key_cache: Arc<RwLock<HashMap<String, bool>>>,
@@ -105,6 +108,7 @@ impl AppContext {
             rate_limiter,
             worker_registry,
             policy_registry,
+            discovery: None,
             router_manager,
             response_storage,
             api_key_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -122,19 +126,30 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub(crate) fn pd_router(&self) -> Result<Arc<dyn RouterTrait>, String> {
+        match &self.router_manager {
+            Some(manager) => manager
+                .pd_router()
+                .ok_or_else(|| "no managed P/D router".into()),
+            None => Ok(self.router.clone()),
+        }
+    }
+
     /// Programmatic equivalent of the startup config file, also used by
     /// embedders and tests with independent application lifetimes.
     pub fn start_scaling(
         &self,
         config: ScalingConfig,
-        discovery: Option<ServiceDiscoveryConfig>,
     ) -> Result<Option<Arc<ScalingRuntime>>, String> {
+        if !config.enabled {
+            return Ok(None);
+        }
         ScalingRuntime::start(
             config,
-            self.router.clone(),
+            self.pd_router()?,
             self.context.client.clone(),
             self.context.router_config.api_key.clone(),
-            discovery,
+            self.context.discovery.clone(),
             Arc::new(SystemClock::default()),
         )
     }
@@ -149,7 +164,6 @@ async fn sink_handler() -> Response {
 /// Routes requests through the router's route_transparent method
 async fn transparent_proxy_handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
     // The router owns this admin namespace even when scaling is disabled.
-    // An unmatched feedback request must never forward its bearer token to a worker.
     let path = req.uri().path();
     if path == "/scaling/v1/scopes" || path.starts_with("/scaling/v1/scopes/") {
         return StatusCode::NOT_FOUND.into_response();
@@ -561,38 +575,6 @@ async fn authorize_request(
     } else {
         Err((StatusCode::UNAUTHORIZED, AUTH_FAILURE_MESSAGE).into_response())
     }
-}
-
-async fn authorize_scaling_writer(
-    state: &Arc<AppState>,
-    scaling: &ScalingRuntime,
-    headers: &http::HeaderMap,
-) -> Result<(), Response> {
-    let denied = || {
-        (
-            StatusCode::UNAUTHORIZED,
-            "operator bearer credential required",
-        )
-            .into_response()
-    };
-    let mut values = headers.get_all(http::header::AUTHORIZATION).iter();
-    let token = values
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .and_then(|auth| auth.strip_prefix("Bearer "))
-        .map(str::trim)
-        .filter(|token| !token.is_empty() && values.next().is_none())
-        .ok_or_else(denied)?;
-    if let Some(dedicated) = &scaling.operator_bearer_token {
-        return dedicated.matches(token).then_some(()).ok_or_else(denied);
-    }
-    if state.context.router_config.api_key.as_deref() == Some(token) {
-        return Ok(());
-    }
-    if state.context.api_key_validation_urls.is_empty() {
-        return Err(denied());
-    }
-    authorize_request(state, headers).await
 }
 
 async fn add_worker(
@@ -1035,26 +1017,6 @@ pub fn build_app_with_options(
         struct ScopeQuery {
             view: Option<String>,
         }
-        let writer = scaling.clone();
-        admin_routes = admin_routes.route(
-            "/scaling/v1/scopes/{id}/feedback",
-            put(
-                move |State(state): State<Arc<AppState>>,
-                      id: Result<Path<String>, axum::extract::rejection::PathRejection>,
-                      request: Request| async move {
-                    let response =
-                        match authorize_scaling_writer(&state, &writer, request.headers()).await {
-                            Err(denied) => denied,
-                            Ok(()) => match id {
-                                Ok(Path(id)) => scaling::publish::put(&writer, &id, request).await,
-                                Err(error) => error.into_response(),
-                            },
-                        };
-                    scaling::publish::no_store(response)
-                },
-            )
-            .layer(DefaultBodyLimit::max(16 * 1024)),
-        );
         admin_routes = admin_routes.route(
             "/scaling/v1/scopes/{id}",
             get(
@@ -1170,16 +1132,9 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
 
     // Initialize prometheus metrics exporter
     println!("DEBUG: Initializing Prometheus metrics");
-    let prometheus = match config.prometheus_config {
-        Some(prometheus_config) => Some(
-            metrics::start_router_prometheus(
-                prometheus_config,
-                scaling_config.as_ref().is_some_and(|cfg| cfg.enabled),
-            )
-            .await?,
-        ),
-        None => None,
-    };
+    if let Some(prometheus_config) = config.prometheus_config {
+        metrics::start_prometheus(prometheus_config);
+    }
     println!("DEBUG: Prometheus metrics initialized");
 
     info!(
@@ -1212,7 +1167,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
 
     // Create the application context with all dependencies
     println!("DEBUG: Creating AppContext");
-    let app_context = AppContext::new(
+    let mut app_context = AppContext::new(
         config.router_config.clone(),
         client.clone(),
         config.router_config.max_concurrent_requests,
@@ -1221,10 +1176,14 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     )?;
     println!("DEBUG: AppContext created");
 
+    app_context.discovery = config
+        .service_discovery_config
+        .as_ref()
+        .filter(|d| d.enabled && d.pd_mode)
+        .map(|_| DiscoveryHandle::default());
     let app_context = Arc::new(app_context);
 
     // Create the appropriate router based on enable_igw flag
-    let mut managed_pd = None;
     let (router, router_manager): (Arc<dyn RouterTrait>, Option<Arc<RouterManager>>) =
         if config.router_config.enable_igw {
             info!("Multi-router mode enabled (enable_igw=true)");
@@ -1270,11 +1229,8 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
             {
                 Ok(http_pd) => {
                     info!("Created HTTP vLLM PD router");
-                    let http_pd: Arc<dyn RouterTrait> = Arc::from(http_pd);
-                    if scaling_config.as_ref().is_some_and(|s| s.enabled) {
-                        managed_pd = Some(http_pd.clone());
-                    }
-                    router_manager.register_router(RouterId::new("http-pd".to_string()), http_pd);
+                    router_manager
+                        .register_router(RouterId::new("http-pd".to_string()), Arc::from(http_pd));
                 }
                 Err(e) => {
                     warn!("Failed to create HTTP vLLM PD router: {e}");
@@ -1330,26 +1286,25 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         concurrency_queue_tx: limiter.queue_tx.clone(),
         router_manager,
     });
-    let router_arc = Arc::clone(&app_state.router);
     let scaling = match scaling_config {
-        Some(scaling) => ScalingRuntime::start(
-            scaling,
-            managed_pd.unwrap_or_else(|| app_state.router.clone()),
-            client.clone(),
-            config.router_config.api_key.clone(),
-            config.service_discovery_config.clone(),
-            Arc::new(SystemClock::default()),
-        )?,
+        Some(config) => app_state.start_scaling(config)?,
         None => None,
     };
-    if let (Some(prometheus), Some(runtime)) = (&prometheus, &scaling) {
-        prometheus.attach_scaling(runtime);
-    }
 
-    // Start the service discovery if enabled
     if let Some(service_discovery_config) = config.service_discovery_config {
         if service_discovery_config.enabled {
-            match start_service_discovery(service_discovery_config, router_arc).await {
+            let router = if service_discovery_config.pd_mode {
+                app_state.pd_router()?
+            } else {
+                app_state.router.clone()
+            };
+            match start_service_discovery_with_handle(
+                service_discovery_config,
+                router,
+                app_context.discovery.clone(),
+            )
+            .await
+            {
                 Ok(handle) => {
                     info!("Service discovery started");
                     // Spawn a task to handle the service discovery thread

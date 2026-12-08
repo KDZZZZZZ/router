@@ -121,15 +121,12 @@ pub(super) fn observe_stage_status(status: StatusCode, stage: Attribution) {
 
 fn observe_prefill_send(attempt: &PdAttempt, request: &Value) {
     if let Some(handle) = ingress::current() {
-        match attempt
-            .observed_prompt_tokens()
-            .map(PromptMeasure::Tokens)
-            .unwrap_or_else(|| prompt_measure(request))
-        {
-            PromptMeasure::Tokens(n) => handle.offer_exact(n),
-            PromptMeasure::Bytes(n) => handle.offer_bytes(n),
-            PromptMeasure::Unknown => handle.offer_unknown(),
-        }
+        handle.offer(
+            attempt
+                .observed_prompt_tokens()
+                .map(PromptMeasure::Tokens)
+                .unwrap_or_else(|| prompt_measure(request)),
+        );
     }
 }
 
@@ -1449,6 +1446,11 @@ impl VllmPDRouter {
             &context,
             defer_decode,
         )?;
+        ingress::bind_selected(
+            model_id,
+            prefill_workers[selection.prefill.worker_index].as_ref(),
+            decode_workers[selection.decode.worker_index].as_ref(),
+        );
         Some(Admission {
             selection,
             attempt,
@@ -1710,23 +1712,13 @@ impl VllmPDRouter {
             .get("stream")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let decode_targets = if self.use_discovery {
-            pd_program_adapter::discovered_decode_instances(
-                &self.service_registry,
-                self.intra_node_data_parallel_size,
-            )
-            .iter()
-            .map(|(address, _)| pd_program_adapter::discovered_target(address))
-            .collect::<Vec<_>>()
-        } else {
-            self.pd_router
-                .worker_registry
-                .get_decode_workers()
-                .into_iter()
-                .filter(|worker| worker.is_available())
-                .map(|worker| pd_program_adapter::worker_target(&worker))
-                .collect::<Vec<_>>()
-        };
+        let decode_targets = pd_program_adapter::decode_targets(
+            self.worker_registry(),
+            &self.service_registry,
+            self.use_discovery,
+            self.intra_node_data_parallel_size,
+            request.get("model").and_then(Value::as_str),
+        );
         let completion =
             match observe_program_wait(runtime.acquire(headers, &request, path, &decode_targets))
                 .await
@@ -1739,10 +1731,11 @@ impl VllmPDRouter {
         if let Some(object) = request.as_object_mut() {
             object.remove("kv_transfer_params");
         }
-        let target_id = completion.dispatch().target_id.clone();
+        let model = request.get("model").and_then(Value::as_str);
+        let target_id = &completion.dispatch().target_id;
         // Admission waits, so resolve the committed D against the live pool
         // instead of the candidate list used to propose targets before the wait.
-        let Some(decode_worker) = self.program_decode_worker(&target_id) else {
+        let Some(decode_worker) = self.program_decode_worker(target_id, model) else {
             return Some(program_unavailable(
                 &completion,
                 "Program decode target left the pool",
@@ -1750,7 +1743,7 @@ impl VllmPDRouter {
         };
         // Snapshot once per turn: upstream returns a Result now, and the
         // cold fallback below reuses the selection made from this snapshot.
-        let prefill_candidates = match self.program_prefill_candidates() {
+        let prefill_candidates = match self.program_prefill_candidates(model) {
             Ok(candidates) => candidates,
             Err(error) => {
                 RouterMetrics::record_pd_error("server_selection");
@@ -1785,6 +1778,11 @@ impl VllmPDRouter {
                             (pd_program_adapter::worker_target(worker), worker.clone())
                         })
                         .collect::<Vec<_>>();
+                    ingress::bind_selected(
+                        model,
+                        prefill_workers[index].as_ref(),
+                        decode_worker.as_ref(),
+                    );
                     let started = Instant::now();
                     if let Some(result) = super::pd_warm_remote::execute(
                         runtime,
@@ -1836,6 +1834,7 @@ impl VllmPDRouter {
                 "No feasible registered P/D pair",
             ));
         };
+        ingress::bind_selected(model, prefill_worker.as_ref(), decode_worker.as_ref());
         let permit = match observe_program_wait(runtime.reserve_prefill(&prefill_id)).await {
             Ok(permit) => permit,
             Err(error) => {
@@ -1843,7 +1842,12 @@ impl VllmPDRouter {
                 return Some(pd_program_adapter::error_response(error));
             }
         };
-        if !self.program_targets_are_live(&prefill_id, &target_id) {
+        let live = if self.use_discovery {
+            self.discovered_program_targets_are_live(&prefill_id, target_id)
+        } else {
+            runtime.workers_are_live(&prefill_worker, &decode_worker, model)
+        };
+        if !live {
             return Some(program_unavailable(
                 &completion,
                 "PD target changed while waiting for prefill capacity",
@@ -1883,27 +1887,35 @@ impl VllmPDRouter {
     }
 
     /// Decode worker for the D target the scheduler committed to.
-    fn program_decode_worker(&self, target_id: &str) -> Option<Arc<dyn Worker>> {
+    fn program_decode_worker(
+        &self,
+        target_id: &str,
+        model: Option<&str>,
+    ) -> Option<Arc<dyn Worker>> {
         if self.use_discovery {
             return pd_program_adapter::discovered_decode_worker(
                 &self.service_registry,
                 self.intra_node_data_parallel_size,
                 target_id,
-            );
+            )
+            .filter(|worker| super::pd_router::model_eligible(worker.as_ref(), model));
         }
-        self.pd_router
-            .worker_registry
-            .get_decode_workers()
-            .into_iter()
-            .find(|worker| {
-                worker.is_available() && pd_program_adapter::worker_target(worker).id == target_id
+        self.worker_registry()
+            .get_by_url(target_id)
+            .filter(|worker| {
+                worker.worker_type() == WorkerType::Decode
+                    && worker.is_available()
+                    && super::pd_router::model_eligible(worker.as_ref(), model)
             })
     }
 
     /// P candidates as `(admission id, worker)`. Discovered registrations stay
     /// keyed by their registration so a rank expansion cannot change the
     /// prefill capacity gate it is charged to.
-    fn program_prefill_candidates(&self) -> Result<Vec<ProgramPrefillCandidate>, String> {
+    fn program_prefill_candidates(
+        &self,
+        model: Option<&str>,
+    ) -> Result<Vec<ProgramPrefillCandidate>, String> {
         if self.use_discovery {
             let mut candidates = Vec::new();
             for snapshot in self
@@ -1912,7 +1924,9 @@ impl VllmPDRouter {
             {
                 let id = pd_program_adapter::discovered_target(&snapshot.0).id;
                 for worker in self.discovery_candidates(vec![snapshot], ServiceType::Prefill)? {
-                    candidates.push((id.clone(), worker));
+                    if super::pd_router::model_eligible(worker.as_ref(), model) {
+                        candidates.push((id.clone(), worker));
+                    }
                 }
             }
             Ok(candidates)
@@ -1922,7 +1936,10 @@ impl VllmPDRouter {
                 .worker_registry
                 .get_prefill_workers()
                 .into_iter()
-                .filter(|worker| worker.is_available())
+                .filter(|worker| {
+                    worker.is_available()
+                        && super::pd_router::model_eligible(worker.as_ref(), model)
+                })
                 .map(|worker| (pd_program_adapter::worker_target(&worker).id, worker))
                 .collect())
         }
@@ -2001,40 +2018,17 @@ impl VllmPDRouter {
 
     /// Recheck the bound endpoints after a capacity wait: an expired
     /// registration or a removed worker must not receive the dispatch.
-    fn program_targets_are_live(&self, prefill_id: &str, decode_id: &str) -> bool {
-        let prefill_live = if self.use_discovery {
-            self.service_registry
-                .get_prefill_instances()
-                .iter()
-                .any(|(address, _)| pd_program_adapter::discovered_target(address).id == prefill_id)
-        } else {
-            self.pd_router
-                .worker_registry
-                .get_prefill_workers()
-                .iter()
-                .any(|worker| {
-                    worker.is_available()
-                        && pd_program_adapter::worker_target(worker).id == prefill_id
-                })
-        };
-        let decode_live = if self.use_discovery {
-            pd_program_adapter::discovered_decode_instance_by_id(
+    fn discovered_program_targets_are_live(&self, prefill_id: &str, decode_id: &str) -> bool {
+        self.service_registry
+            .get_prefill_instances()
+            .iter()
+            .any(|(address, _)| pd_program_adapter::discovered_target(address).id == prefill_id)
+            && pd_program_adapter::discovered_decode_instance_by_id(
                 &self.service_registry,
                 self.intra_node_data_parallel_size,
                 decode_id,
             )
             .is_some()
-        } else {
-            self.pd_router
-                .worker_registry
-                .get_decode_workers()
-                .iter()
-                .any(|worker| {
-                    worker.is_available()
-                        && pd_program_adapter::worker_target(worker).id == decode_id
-                })
-        };
-        prefill_live && decode_live
     }
 
     /// Select a P/D pair among the discovered instances. Request headers reach
@@ -3562,7 +3556,10 @@ impl VllmPDRouter {
 
     /// Inspect the same P/D pools, model eligibility and hard topology as admission.
     /// This takes no reservations and never transitions a worker's circuit breaker.
-    pub fn scaling_view(&self, model: &str) -> Result<crate::scaling::membership::PdView, String> {
+    pub fn scaling_view(
+        &self,
+        model: &str,
+    ) -> Result<crate::scaling::membership::PdView<'_>, String> {
         use super::pd_types::Stage;
         use crate::scaling::{
             contract::{Lifecycle, Role},
@@ -3598,8 +3595,6 @@ impl VllmPDRouter {
                 .map(|(id, worker)| (format!("registry/{}", id.as_str()), worker))
                 .collect()
         };
-        let mut prefill = Vec::new();
-        let mut decode = Vec::new();
         let mut members = Vec::new();
         let mut excluded = std::collections::BTreeSet::new();
         let ledger = self.pd_router.pd_load.snapshot();
@@ -3608,9 +3603,9 @@ impl VllmPDRouter {
             .map(|(stage, ep)| (*stage, ep.http_url.as_str(), ep.dp_rank.is_some()))
             .collect();
         for (incarnation, worker) in workers {
-            let (role, stage, pool) = match worker.worker_type() {
-                WorkerType::Prefill { .. } => (Role::Prefill, Stage::Prefill, &mut prefill),
-                WorkerType::Decode => (Role::Decode, Stage::Decode, &mut decode),
+            let (role, stage) = match worker.worker_type() {
+                WorkerType::Prefill { .. } => (Role::Prefill, Stage::Prefill),
+                WorkerType::Decode => (Role::Decode, Stage::Decode),
                 WorkerType::Regular => continue,
             };
             let endpoint = PdEndpoint::for_worker(worker.as_ref());
@@ -3619,7 +3614,9 @@ impl VllmPDRouter {
                 continue;
             }
             let width = worker.dp_size().unwrap_or(1);
-            if width > MAX_DP_SIZE || endpoint.dp_rank.is_some_and(|rank| rank >= width) {
+            if !(1..=MAX_DP_SIZE).contains(&width)
+                || endpoint.dp_rank.is_some_and(|rank| rank >= width)
+            {
                 return Err("invalid DP slot in the scaling inventory".into());
             }
             // Match admission's aggregate/rank exclusion without triggering its stateful
@@ -3644,18 +3641,7 @@ impl VllmPDRouter {
                 incarnation,
                 lifecycle,
             });
-            pool.push(worker);
         }
-        let allowed_pairs = self
-            .pd_router
-            .kv_state
-            .as_ref()
-            .and_then(|kv| kv.allowed_worker_pairs(&prefill, &decode))
-            .map(|pairs| {
-                let mut pairs: Vec<_> = pairs.into_iter().collect();
-                pairs.sort_unstable();
-                pairs
-            });
         let mut reservations = Vec::new();
         for ((stage, endpoint), load) in ledger {
             let role = match stage {
@@ -3677,8 +3663,13 @@ impl VllmPDRouter {
         }
         Ok(PdView {
             members,
+            other_models: excluded,
             registry_revision,
-            allowed_pairs,
+            configured_pairs: self
+                .pd_router
+                .kv_state
+                .as_ref()
+                .and_then(|kv| kv.configured_worker_pairs()),
             reservations,
         })
     }
@@ -3823,6 +3814,7 @@ impl RouterTrait for VllmPDRouter {
         body: &crate::protocols::spec::ChatCompletionRequest,
         _model_id: Option<&str>,
     ) -> Response {
+        ingress::bind_model(body.model.as_deref());
         if let Some(response) = reject_full_report(
             self.pd_router.kv_state.is_some(),
             body.other.get("vllm_xargs"),
@@ -3865,6 +3857,7 @@ impl RouterTrait for VllmPDRouter {
         body: &crate::protocols::spec::CompletionRequest,
         _model_id: Option<&str>,
     ) -> Response {
+        ingress::bind_model(body.model.as_deref());
         if let Some(response) = reject_full_report(
             self.pd_router.kv_state.is_some(),
             body.other.get("vllm_xargs"),
@@ -4023,6 +4016,7 @@ impl RouterTrait for VllmPDRouter {
         method: &Method,
         body: serde_json::Value,
     ) -> Response {
+        ingress::bind_model(body.get("model").and_then(Value::as_str));
         if let Some(response) =
             reject_full_report(self.pd_router.kv_state.is_some(), body.get("vllm_xargs"))
         {
@@ -4264,7 +4258,7 @@ mod tests {
             .admit_bound(prefill, decode.clone());
         let admitted = router.scaling_view("model").unwrap();
         assert_eq!(admitted.members.len(), 2);
-        assert!(admitted.allowed_pairs.is_none());
+        assert!(admitted.configured_pairs.is_none());
         assert_eq!(
             admitted
                 .members
@@ -4316,6 +4310,124 @@ mod tests {
         );
     }
 
+    fn scaling_inventory(
+        view: crate::scaling::membership::PdView<'_>,
+    ) -> crate::scaling::membership::Membership {
+        use crate::scaling::{
+            contract::{ByRole, FakeClock},
+            membership::reconcile,
+        };
+        let one = std::num::NonZeroU32::MIN;
+        reconcile(
+            view,
+            None,
+            "m",
+            &ByRole {
+                prefill: one,
+                decode: one,
+            },
+            &FakeClock::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn scaling_does_not_fill_a_missing_dp_rank_from_an_aggregate() {
+        use crate::scaling::contract::Lifecycle;
+        let router = test_vllm_pd_router().await;
+        let base = "http://decode";
+        let registry = router.worker_registry();
+        registry.register(Arc::new(BasicWorker::new(base.into(), WorkerType::Decode)));
+        let observe = || scaling_inventory(router.scaling_view("m").unwrap());
+        assert_eq!(observe().units[0].engines[0].lifecycle, Lifecycle::Routable);
+        let rank = |r| Arc::new(DPAwareWorker::new(base.into(), r, 2, WorkerType::Decode));
+        registry.register(rank(1));
+        let partial = observe();
+        let slots = &partial.units[0].engines;
+        assert_eq!(slots[0].lifecycle, Lifecycle::Missing);
+        assert_eq!(slots[1].lifecycle, Lifecycle::Routable);
+        assert_eq!(partial.targets.len(), 1);
+        registry.register(rank(0));
+        let complete = observe();
+        assert_eq!(complete.targets.len(), 2);
+        assert!(complete.units[0]
+            .engines
+            .iter()
+            .all(|e| e.lifecycle == Lifecycle::Routable));
+    }
+
+    #[tokio::test]
+    async fn scaling_pairs_require_currently_routable_endpoints_on_both_sides() {
+        use crate::scaling::contract::Lifecycle;
+        let mut router = test_vllm_pd_router().await;
+        let prefill = |rank| {
+            Arc::new(DPAwareWorker::new(
+                "http://p".into(),
+                rank,
+                2,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ))
+        };
+        let p0 = prefill(0);
+        let p1 = prefill(1);
+        let d = Arc::new(BasicWorker::new("http://d".into(), WorkerType::Decode));
+        router.pd_router.kv_state = Some(
+            super::super::pd_kv_state::PdKvState::start(
+                reqwest::Client::new(),
+                None,
+                HashMap::new(),
+                router.kv_connector,
+                HashMap::from([(p0.base_url().into(), vec![d.base_url().into()])]),
+                router.pd_router.worker_registry.clone(),
+                None,
+                None,
+                false,
+                true,
+                true,
+            )
+            .await,
+        );
+        router.worker_registry().register(p0.clone());
+        router.worker_registry().register(p1.clone());
+        router.worker_registry().register(d.clone());
+        router.worker_registry().register(Arc::new(BasicWorker::new(
+            "http://unpaired".into(),
+            WorkerType::Decode,
+        )));
+        let states = || {
+            let inventory = scaling_inventory(router.scaling_view("m").unwrap());
+            assert!(inventory.static_pairs_configured);
+            inventory
+                .units
+                .into_iter()
+                .map(|u| {
+                    (
+                        u.id,
+                        u.engines
+                            .into_iter()
+                            .map(|e| e.lifecycle)
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<HashMap<_, _>>()
+        };
+        let connected = states();
+        assert_eq!(connected["http://p"], [Lifecycle::Routable; 2]);
+        assert_eq!(connected["http://d"], [Lifecycle::Routable]);
+        assert_eq!(connected["http://unpaired"], [Lifecycle::Unreachable]);
+        p1.set_healthy(false);
+        assert_eq!(states()["http://d"], [Lifecycle::Routable]);
+        d.set_healthy(false);
+        assert_eq!(
+            states()["http://p"],
+            [Lifecycle::Unreachable, Lifecycle::Unhealthy]
+        );
+        p0.set_healthy(false);
+        d.set_healthy(true);
+        assert_eq!(states()["http://d"], [Lifecycle::Unreachable]);
+    }
+
     #[tokio::test]
     async fn scaling_observes_zmq_pinned_ranks_with_an_empty_static_registry() {
         let mut router = test_vllm_pd_router().await;
@@ -4333,6 +4445,18 @@ mod tests {
         assert_eq!(view.members[0].endpoint.http_url, "http://p:8000");
         assert_eq!(view.members[0].endpoint.dp_rank, Some(2));
         assert_eq!(view.members[0].width, 4);
+        let inventory = scaling_inventory(view);
+        assert_eq!(inventory.targets.len(), 1);
+        let slots = &inventory.units[0].engines;
+        assert_eq!(slots.len(), 4);
+        assert_eq!(
+            slots[2].lifecycle,
+            crate::scaling::contract::Lifecycle::Routable
+        );
+        assert_eq!(
+            slots[1].lifecycle,
+            crate::scaling::contract::Lifecycle::Missing
+        );
         router.service_registry.register_test_instance(
             "broken:8000".into(),
             "tcp://broken:5000".into(),
@@ -5347,10 +5471,7 @@ mod tests {
                         assert_eq!(usage["total_tokens"], 78);
                         assert_eq!(usage[details]["cached_tokens"], 4);
                         let offered = ingress.rotate().prefill_offers;
-                        assert_eq!(
-                            (offered.byte_proxy_requests, offered.prompt_utf8_bytes),
-                            (1, 5)
-                        );
+                        assert_eq!(offered.pure_text_requests, 1);
 
                         let response = ingress
                             .observe(router.route_transparent(

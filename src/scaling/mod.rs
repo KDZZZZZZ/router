@@ -1,17 +1,4 @@
-//! Opt-in observations and actuator publication for a disaggregated vLLM router.
-//!
-//! Set `VLLM_ROUTER_SCALING_CONFIG` to a JSON file. For a dedicated model
-//! listener, a minimal config is
-//! `{"scopes":[{"id":"chat","binding":{"model":"served-model"}}]}`.
-//! Bind shared listeners explicitly with disjoint routes or authorities.
-//!
-//! `ScalingRuntime::start_with_strategies` accepts a strategy per scope.
-//! The default `ObserveOnly` strategy recommends holding. In shadow mode
-//! GET exposes the full decision. Pull and operator consumers can read the
-//! current evaluation's time-limited actuation lease.
-//! Removal requires `bounds.drain_supported` and a stable observation window.
-//! A deployment with hard endpoint pairs must describe its legal future
-//! unit counts with `bounds.topology` (a fixed ratio or explicit pairs).
+//! Opt-in physical P/D pool observations and bounded recommendations. See docs/scaling.md.
 pub mod collect;
 pub mod contract;
 pub(crate) mod frames;
@@ -19,12 +6,7 @@ pub mod harness;
 pub mod ingress;
 pub mod membership;
 pub mod publish;
-
-#[cfg(all(test, feature = "cpu", feature = "ready"))]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod app_tests;
-
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+pub mod strategy;
 
 use axum::{
     extract::{Request, State},
@@ -32,267 +14,124 @@ use axum::{
     response::Response,
 };
 use parking_lot::{Mutex, RwLock};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle, time::MissedTickBehavior};
 use uuid::Uuid;
 
 use crate::{
     routers::{http::vllm_pd_router::VllmPDRouter, RouterTrait},
-    service_discovery::ServiceDiscoveryConfig,
+    service_discovery::DiscoveryHandle,
 };
 use collect::WorkerCollector;
 use contract::{
-    BlockReason, Clock, ControlInput, Decision, EngineTelemetry, IngressWindow, Intent,
-    ObserveOnly, OperatorToken, PublicationMode, RolloutStatus, ScalingConfig, ScalingStrategy,
-    ScopePolicy, Snapshot, SnapshotKey, StrategySpec,
+    Clock, Evaluation, Outcome, ScalingConfig, ScalingStrategy, ScopePolicy, Snapshot,
+    StrategySpec, GENERATION_ROUTES,
 };
 use harness::ControllerHarness;
 use ingress::Ingress;
-use membership::{reconcile, Membership, PdView, PodInventory};
+use membership::{reconcile, Membership};
+use publish::prometheus;
 
-pub struct Evaluation {
-    pub snapshot: Arc<Snapshot>,
-    pub mode: PublicationMode,
-    pub decision: Decision,
-    pub rollout: RolloutStatus,
-    pub diagnostics: Vec<BlockReason>,
-    pub control: ControlInput,
-    metrics: publish::ObservationMetrics,
-    operator_feedback: Option<Arc<publish::FeedbackReceipt>>,
-}
-
-impl Evaluation {
-    fn new(
-        snapshot: Arc<Snapshot>,
-        mode: PublicationMode,
-        harness: &mut ControllerHarness,
-        control: ControlInput,
-        metrics: publish::ObservationMetrics,
-        operator_feedback: Option<Arc<publish::FeedbackReceipt>>,
-        now: u64,
-    ) -> Arc<Self> {
-        let decision = harness.evaluate_at(&snapshot, &control, now);
-        Arc::new(Self {
-            snapshot,
-            mode,
-            decision,
-            rollout: harness.rollout(),
-            diagnostics: harness.diagnostics().to_vec(),
-            control,
-            metrics,
-            operator_feedback,
-        })
-    }
-
-    /// An external reader checks the lease against the current time in this
-    /// router epoch, even if the collector has stopped publishing snapshots.
-    pub fn actuation_lease(&self, now_ms: u64) -> Option<&Intent> {
-        match (self.mode, &self.decision) {
-            (PublicationMode::Pull | PublicationMode::Operator, Decision::Recommend(intent))
-                if intent.is_valid_at(now_ms) =>
-            {
-                Some(intent)
-            }
-            _ => None,
-        }
-    }
+pub struct PublishedWindow {
+    pub snapshot: Snapshot,
+    pub evaluation: Evaluation,
 }
 
 struct Scope {
     policy: Arc<ScopePolicy>,
     ingress: Arc<Ingress>,
-    // Serializes every read-modify-publish operation, including feedback during a scrape.
     harness: Mutex<ControllerHarness>,
-    latest: RwLock<Arc<Evaluation>>,
+    latest: RwLock<Arc<PublishedWindow>>,
 }
 
 impl Scope {
     fn new(
         policy: ScopePolicy,
-        mode: PublicationMode,
         epoch: Uuid,
         clock: Arc<dyn Clock>,
         strategy: Arc<dyn ScalingStrategy>,
     ) -> Self {
         let now = clock.now_ms();
-        let snapshot = Snapshot {
-            key: SnapshotKey {
-                scope: policy.id.clone(),
-                router_epoch: epoch,
-                sequence: 0,
-            },
-            start_ms: now,
-            end_ms: now,
-            ingress_observed_at_ms: None,
-            ingress: IngressWindow::empty(policy.slo),
-            units: Vec::new(),
-            reservations: Vec::new(),
-            allowed_pairs: None,
-            pod_source: Default::default(),
-            membership_observed_at_ms: None,
-        };
+        let snapshot = Snapshot::empty(&policy, epoch, now);
         let policy = Arc::new(policy);
-        let mut harness = ControllerHarness::new(policy.clone(), epoch, clock.clone(), strategy);
-        let latest = Evaluation::new(
-            Arc::new(snapshot),
-            mode,
-            &mut harness,
-            ControlInput::default(),
-            Default::default(),
-            None,
-            now,
-        );
+        let mut harness = ControllerHarness::new(policy.clone(), epoch, strategy);
+        let evaluation = harness.evaluate(&snapshot, now);
         Self {
             ingress: Ingress::new(clock, policy.slo),
             policy,
             harness: Mutex::new(harness),
-            latest: RwLock::new(latest),
+            latest: RwLock::new(Arc::new(PublishedWindow {
+                snapshot,
+                evaluation,
+            })),
         }
-    }
-
-    fn latest(&self) -> Arc<Evaluation> {
-        self.latest.read().clone()
     }
 
     fn publish(
         &self,
-        mut membership: Membership,
+        membership: Membership,
         stamp: Option<u64>,
-        measurements: &mut impl Iterator<Item = EngineTelemetry>,
-        update: Option<(&SnapshotKey, &ControlInput)>,
-        clock: &dyn Clock,
-    ) -> Result<(), RefreshError> {
-        for (unit_index, engine_index, _) in &membership.targets {
-            let unit = &mut membership.units[*unit_index];
-            let mut telemetry = measurements.next().expect("one measurement per target");
-            if let Some(profile) = &self.policy.capacity_profile {
-                telemetry.apply_profile(profile.limits.get(unit.role));
-            }
-            unit.engines[*engine_index].telemetry = telemetry;
-        }
-        let mut harness = self.harness.lock();
-        let previous = self.latest();
-        // A writer may have advanced while this batch was in flight. Keep its
-        // newer control state and still publish every collected counter interval.
-        let validated = update.map_or(Ok(()), |(basis, input)| {
-            Self::validate_update(&previous, &harness, basis, input, clock.now_ms())
-        });
-        let (end_ms, mut ingress) = self.ingress.cut();
+        pressure: bool,
+        collection: &Collection,
+    ) {
+        let (end_ms, mut ingress, routes) = self.ingress.cut();
         ingress.stage_reservations_now = membership.reservation_counts();
-        let mut key = previous.snapshot.key.clone();
+        let prior = self.latest.read();
+        // The worker interval can include completions from just before the previous ingress cut.
+        ingress.prefill_offers.non_text_carry |= prior.snapshot.unattributed_capacity_pressure;
+        let mut key = prior.snapshot.key.clone();
         key.sequence += 1;
         let snapshot = Snapshot {
             key,
-            start_ms: previous.snapshot.end_ms,
+            start_ms: prior.snapshot.end_ms,
             end_ms,
-            ingress_observed_at_ms: Some(end_ms),
             ingress,
+            routes,
+            unattributed_capacity_pressure: pressure,
+            ingress_observed_at_ms: Some(end_ms),
             units: membership.units,
             reservations: membership.reservations,
-            allowed_pairs: membership.allowed_pairs,
+            static_pairs_configured: membership.static_pairs_configured,
             pod_source: membership.pod_source,
             membership_observed_at_ms: stamp,
         };
-        let mut control = previous.control.clone();
-        if let Some((_, update)) = update.filter(|_| validated.is_ok()) {
-            if update.platform.is_some() {
-                control.platform.clone_from(&update.platform);
-            }
-            if update.feedback.is_some() {
-                control.feedback.clone_from(&update.feedback);
-            }
-        }
-        let metrics = publish::ObservationMetrics::from_snapshot(
+        drop(prior);
+        let evaluation = self
+            .harness
+            .lock()
+            .evaluate(&snapshot, collection.clock.now_ms());
+        prometheus::publish(
+            &self.policy,
             &snapshot,
-            &self.policy.observations,
-            previous.metrics,
+            &evaluation,
+            collection.actuation_enabled,
+            collection.clock.as_ref(),
         );
-        let next = Evaluation::new(
-            Arc::new(snapshot),
-            previous.mode,
-            &mut harness,
-            control,
-            metrics,
-            previous.operator_feedback.clone(),
-            clock.now_ms(),
-        );
-        *self.latest.write() = next;
-        validated
+        *self.latest.write() = Arc::new(PublishedWindow {
+            snapshot,
+            evaluation,
+        });
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum RefreshError {
-    #[error("unknown scaling scope")]
-    UnknownScope,
-    #[error("snapshot basis belongs to another router epoch or a future collection")]
-    InvalidBasis,
-    #[error("control observation is from the future or conflicts with a newer receipt")]
-    InvalidReceipt,
-    #[error("feedback does not refer to the active intent")]
-    IntentMismatch,
-}
-
-impl Scope {
-    fn validate_update(
-        latest: &Evaluation,
-        harness: &ControllerHarness,
-        basis: &SnapshotKey,
-        update: &ControlInput,
-        now: u64,
-    ) -> Result<(), RefreshError> {
-        let current = &latest.snapshot.key;
-        if current.router_epoch != basis.router_epoch || basis.sequence > current.sequence {
-            return Err(RefreshError::InvalidBasis);
-        }
-        if update
-            .platform
-            .as_ref()
-            .is_some_and(|p| !harness.accepts_platform(p, now))
-        {
-            return Err(RefreshError::InvalidReceipt);
-        }
-        if let Some(feedback) = &update.feedback {
-            let last = latest.control.feedback.as_ref();
-            if (latest.operator_feedback.is_some() && last != Some(feedback))
-                || feedback.observed_at_ms > now
-                || last.is_some_and(|previous| {
-                    feedback.observed_at_ms < previous.observed_at_ms
-                        || feedback.observed_at_ms == previous.observed_at_ms
-                            && feedback != previous
-                })
-            {
-                return Err(RefreshError::InvalidReceipt);
-            }
-            if last != Some(feedback)
-                && !harness.active_intent().is_some_and(|intent| {
-                    feedback.router_epoch == current.router_epoch
-                        && feedback.intent_id == intent.intent_id
-                        && feedback.sequence == intent.sequence
-                        && intent.is_valid_at(feedback.observed_at_ms)
-                        && intent.is_valid_at(now)
-                })
-            {
-                return Err(RefreshError::IntentMismatch);
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Task ownership follows the mounted app. Collection futures and Pod watches
-/// are cancelled together when the last application owner is dropped.
 pub struct ScalingRuntime {
-    scopes: Arc<BTreeMap<String, Scope>>,
     collection: Arc<Collection>,
-    tasks: Vec<JoinHandle<()>>,
-    pub(crate) operator_bearer_token: Option<OperatorToken>,
-    feedback_max_skew_ms: u64,
+    task: JoinHandle<()>,
 }
 
 impl Drop for ScalingRuntime {
     fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
+        self.task.abort();
+        *self.collection.publishing.lock() = false;
+        for scope in self.collection.scopes.values() {
+            prometheus::withdraw(&scope.policy);
         }
     }
 }
@@ -303,7 +142,7 @@ impl ScalingRuntime {
         router: Arc<dyn RouterTrait>,
         client: reqwest::Client,
         api_key: Option<String>,
-        discovery: Option<ServiceDiscoveryConfig>,
+        discovery: Option<DiscoveryHandle>,
         clock: Arc<dyn Clock>,
     ) -> Result<Option<Arc<Self>>, String> {
         Self::start_with_strategies(
@@ -317,13 +156,12 @@ impl ScalingRuntime {
         )
     }
 
-    /// An embedder can supply a strategy independently for each configured scope.
-    pub fn start_with_strategies(
+    pub(crate) fn start_with_strategies(
         config: ScalingConfig,
         router: Arc<dyn RouterTrait>,
         client: reqwest::Client,
         api_key: Option<String>,
-        discovery: Option<ServiceDiscoveryConfig>,
+        discovery: Option<DiscoveryHandle>,
         clock: Arc<dyn Clock>,
         mut strategies: BTreeMap<String, Arc<dyn ScalingStrategy>>,
     ) -> Result<Option<Arc<Self>>, String> {
@@ -334,202 +172,207 @@ impl ScalingRuntime {
         if !router.as_any().is::<VllmPDRouter>() {
             return Err("enabled scaling requires a concrete vLLM P/D router".into());
         }
-        let watch = pod_watch_config(
-            config.pod_watch.map(Into::into).or(discovery),
-            &config.scopes,
-        );
+        if let Some(handle) = &discovery {
+            handle.limit_observation_age(
+                config
+                    .scopes
+                    .iter()
+                    .map(|s| s.observations.max_source_age_ms)
+                    .min()
+                    .unwrap(),
+            );
+        }
         let epoch = Uuid::new_v4();
-        let scopes = Arc::new(
-            config
-                .scopes
-                .into_iter()
-                .map(|policy| {
-                    let strategy =
-                        strategies
-                            .remove(&policy.id)
-                            .unwrap_or_else(|| match policy.strategy {
-                                StrategySpec::ObserveOnly => Arc::new(ObserveOnly),
-                            });
-                    (
-                        policy.id.clone(),
-                        Scope::new(
-                            policy,
-                            config.publication_mode,
-                            epoch,
-                            clock.clone(),
-                            strategy,
-                        ),
-                    )
-                })
-                .collect::<BTreeMap<_, _>>(),
-        );
+        let mut scopes = BTreeMap::new();
+        for policy in config.scopes {
+            let strategy = strategies
+                .remove(&policy.id)
+                .unwrap_or_else(|| match policy.strategy {
+                    StrategySpec::ObserveOnly => Arc::new(contract::ObserveOnly),
+                    StrategySpec::Reactive(params) => {
+                        Arc::new(strategy::ReactiveStrategy::new(params))
+                    }
+                });
+            scopes.insert(
+                policy.binding.model.clone(),
+                Scope::new(policy, epoch, clock.clone(), strategy),
+            );
+        }
         if let Some((id, _)) = strategies.first_key_value() {
             return Err(format!("strategy provided for unknown scope {id}"));
         }
-        let pods = PodInventory::default();
-        let mut tasks = Vec::new();
-        if let Some(config) = watch {
-            pods.watch_configured();
-            let inventory = pods.clone();
-            let clock = clock.clone();
-            tasks.push(tokio::spawn(
-                async move { inventory.watch(config, clock).await },
-            ));
-        }
         let collection = Arc::new(Collection {
+            scopes,
             router,
-            pods,
+            discovery,
             clock: clock.clone(),
             metrics_bases: config.metrics_bases,
             workers: AsyncMutex::new(WorkerCollector::new(client, api_key, clock)),
+            actuation_enabled: config.actuation_enabled,
+            publishing: Mutex::new(true),
+            unassigned_pressure: AtomicBool::new(false),
+            unassigned_work: AtomicU64::new(0),
         });
+        if collection.scopes.len() > 1 && !overlapping_pools(&collection.capture()).is_empty() {
+            return Err(
+                "scaling scopes share physical workers; configure one canonical model per pool"
+                    .into(),
+            );
+        }
+        publish::describe();
+        for scope in collection.scopes.values() {
+            prometheus::withdraw(&scope.policy);
+        }
         let periodic = collection.clone();
-        let observed = scopes.clone();
-        tasks.push(tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut ticks = tokio::time::interval(Duration::from_millis(config.interval_ms));
             ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
                 ticks.tick().await;
                 let mut workers = periodic.workers.lock().await;
-                periodic
-                    .tick(&observed, &mut workers, None)
-                    .await
-                    .expect("collection without a control update cannot be rejected");
+                periodic.tick(&mut workers).await;
             }
-        }));
-        Ok(Some(Arc::new(Self {
-            scopes,
-            collection,
-            tasks,
-            operator_bearer_token: config.operator_bearer_token,
-            feedback_max_skew_ms: config.feedback_max_skew_ms,
-        })))
+        });
+        Ok(Some(Arc::new(Self { collection, task })))
     }
 
-    pub fn evaluation(&self, scope: &str) -> Option<Arc<Evaluation>> {
-        Some(self.scopes.get(scope)?.latest())
+    fn scope(&self, id: &str) -> Option<&Scope> {
+        self.collection.scopes.values().find(|s| s.policy.id == id)
     }
 
-    /// Collect a fresh observation batch and return this scope's evaluation
-    /// from that batch. Shared metrics endpoints and counter baselines are
-    /// collected together, just as they are on a periodic tick.
-    pub async fn refresh(&self, scope: &str) -> Result<Arc<Evaluation>, RefreshError> {
-        self.refresh_scope(scope, None).await
+    pub fn evaluation(&self, scope: &str) -> Option<Arc<PublishedWindow>> {
+        Some(self.scope(scope)?.latest.read().clone())
     }
 
-    /// Apply independently timestamped platform and actuator observations to
-    /// the named epoch and publish them together with the next fresh snapshot.
-    /// After the first HTTP feedback receipt, actuator status follows that
-    /// writer's sequence. Independent platform observations can still advance.
-    pub async fn refresh_with_control(
-        &self,
-        basis: &SnapshotKey,
-        update: ControlInput,
-    ) -> Result<Arc<Evaluation>, RefreshError> {
-        self.refresh_scope(&basis.scope, Some((basis, &update)))
-            .await
-    }
-
-    async fn refresh_scope(
-        &self,
-        id: &str,
-        update: Option<(&SnapshotKey, &ControlInput)>,
-    ) -> Result<Arc<Evaluation>, RefreshError> {
-        let scope = self.scopes.get(id).ok_or(RefreshError::UnknownScope)?;
+    pub async fn refresh(&self, scope: &str) -> Option<Arc<PublishedWindow>> {
+        let scope = self.scope(scope)?;
         let mut workers = self.collection.workers.lock().await;
-        if let Some((basis, control)) = update {
-            let harness = scope.harness.lock();
-            Scope::validate_update(
-                &scope.latest(),
-                &harness,
-                basis,
-                control,
-                self.collection.clock.now_ms(),
-            )?;
-        }
-        self.collection
-            .tick(&self.scopes, &mut workers, update)
-            .await?;
-        Ok(scope.latest())
+        self.collection.tick(&mut workers).await;
+        Some(scope.latest.read().clone())
     }
-}
 
-fn pod_watch_config(
-    watch: Option<ServiceDiscoveryConfig>,
-    scopes: &[ScopePolicy],
-) -> Option<ServiceDiscoveryConfig> {
-    let mut watch = watch.filter(|d| {
-        d.enabled && d.pd_mode && !(d.prefill_selector.is_empty() && d.decode_selector.is_empty())
-    })?;
-    let max_age_ms = scopes
-        .iter()
-        .map(|s| s.observations.max_source_age_ms)
-        .min()?;
-    // Relist quiet pools before the strictest scope's membership expires.
-    // The Pod watcher applies a one-second floor. Shorter freshness limits
-    // conservatively block actions between successful observations.
-    watch.check_interval = watch
-        .check_interval
-        .min(Duration::from_millis(max_age_ms.div_ceil(2)));
-    Some(watch)
+    fn unassigned_work(&self, enter: bool) {
+        let collection = &self.collection;
+        if enter {
+            collection
+                .unassigned_pressure
+                .store(true, Ordering::Relaxed);
+            collection.unassigned_work.fetch_add(1, Ordering::Relaxed);
+        } else {
+            collection.unassigned_work.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn unattributed_wait(&self, route: &'static str, enter: bool) {
+        self.unassigned_work(enter);
+        publish::unattributed_wait(route, enter);
+    }
+
+    fn unattributed_outcome(&self, route: &'static str, outcome: Outcome) {
+        if matches!(outcome, Outcome::CapacityRejected(_) | Outcome::Timeout) {
+            self.collection
+                .unassigned_pressure
+                .store(true, Ordering::Relaxed);
+        }
+        publish::unattributed_outcome(route, outcome);
+    }
 }
 
 struct Collection {
+    // Key by canonical model for the request path. Admin reads use the URL-safe scope ID.
+    scopes: BTreeMap<String, Scope>,
     router: Arc<dyn RouterTrait>,
-    pods: PodInventory,
+    discovery: Option<DiscoveryHandle>,
     clock: Arc<dyn Clock>,
     metrics_bases: BTreeMap<String, String>,
-    // One writer owns both the counter baselines and the order of publication.
     workers: AsyncMutex<WorkerCollector>,
+    actuation_enabled: bool,
+    publishing: Mutex<bool>,
+    unassigned_pressure: AtomicBool,
+    unassigned_work: AtomicU64,
+}
+
+// A wildcard registration or reused Pod must not give two scopes authority over the same replica.
+fn overlapping_pools(plans: &[(Membership, Option<u64>)]) -> BTreeSet<usize> {
+    let mut owners = HashMap::new();
+    let mut overlaps = BTreeSet::new();
+    for (i, (membership, _)) in plans.iter().enumerate() {
+        for key in membership.physical_keys() {
+            if let Some(prev) = owners.insert(key, i) {
+                if prev != i {
+                    overlaps.extend([prev, i]);
+                }
+            }
+        }
+    }
+    overlaps
 }
 
 impl Collection {
-    async fn tick(
-        &self,
-        scopes: &BTreeMap<String, Scope>,
-        collector: &mut WorkerCollector,
-        update: Option<(&SnapshotKey, &ControlInput)>,
-    ) -> Result<(), RefreshError> {
+    fn capture(&self) -> Vec<(Membership, Option<u64>)> {
         let pd = self
             .router
             .as_any()
             .downcast_ref::<VllmPDRouter>()
-            .expect("validated router");
-        let mut plans = Vec::with_capacity(scopes.len());
-        let mut targets = Vec::new();
-        for scope in scopes.values() {
-            let binding = &scope.policy.binding;
-            let (view, stamp) = match pd.scaling_view(&binding.model) {
-                Ok(view) => (view, Some(self.clock.now_ms())),
-                Err(error) => {
-                    tracing::warn!(%error, scope=%scope.policy.id, "Scaling membership unavailable");
-                    (PdView::default(), None)
+            .expect("validated P/D router");
+        self.scopes
+            .values()
+            .map(|scope| {
+                let binding = &scope.policy.binding;
+                let view = pd.scaling_view(&binding.model).inspect_err(|error| {
+                    tracing::warn!(%error, scope = %scope.policy.id, "Scaling membership unavailable");
+                });
+                let now = self.clock.now_ms();
+                let stamp = view.as_ref().ok().map(|_| now);
+                let members = reconcile(
+                    view.unwrap_or_default(),
+                    self.discovery.as_ref(),
+                    &binding.model,
+                    &binding.dp_size,
+                    self.clock.as_ref(),
+                );
+                (members, stamp)
+            })
+            .collect()
+    }
+
+    async fn tick(&self, collector: &mut WorkerCollector) {
+        let before = self.capture();
+        let targets: Vec<_> = before
+            .iter()
+            .flat_map(|(m, _)| m.targets.iter().map(|(_, _, e)| e.clone()))
+            .collect();
+        let mut batch = collector
+            .collect(&targets, &self.metrics_bases)
+            .await
+            .into_iter();
+        let after = self.capture();
+        let mut conflicts = overlapping_pools(&before);
+        conflicts.extend(overlapping_pools(&after));
+        let publishing = self.publishing.lock();
+        if !*publishing {
+            return;
+        }
+        let pressure = self.unassigned_pressure.swap(false, Ordering::Relaxed)
+            || self.unassigned_work.load(Ordering::Relaxed) != 0;
+        for (i, (scope, (mut current, mut stamp))) in self.scopes.values().zip(after).enumerate() {
+            let (initial, first_stamp) = &before[i];
+            let samples = batch.by_ref().take(initial.targets.len());
+            if conflicts.contains(&i)
+                || first_stamp.is_none()
+                || stamp.is_none()
+                || !initial.same_basis(&current)
+            {
+                stamp = None;
+                collector.invalidate(initial.targets.iter().map(|(_, _, t)| t));
+                samples.for_each(drop);
+            } else {
+                for ((unit, rank, _), sample) in current.targets.iter().zip(samples) {
+                    current.units[*unit].engines[*rank].telemetry = sample;
                 }
-            };
-            let membership = reconcile(view, &self.pods, &binding.model, &binding.dp_size);
-            targets.extend(
-                membership
-                    .targets
-                    .iter()
-                    .map(|(_, _, target)| target.clone()),
-            );
-            plans.push((scope, membership, stamp));
+            }
+            scope.publish(current, stamp, pressure, self);
         }
-        let batch = collector.collect(&targets, &self.metrics_bases, None).await;
-        let mut measurements = batch.into_iter();
-        let mut result = Ok(());
-        for (scope, membership, stamp) in plans {
-            let control = update.filter(|(key, _)| key.scope == scope.policy.id);
-            let published = scope.publish(
-                membership,
-                stamp,
-                &mut measurements,
-                control,
-                self.clock.as_ref(),
-            );
-            result = result.and(published);
-        }
-        result
     }
 }
 
@@ -538,23 +381,13 @@ pub(crate) async fn observe_ingress(
     request: Request,
     next: Next,
 ) -> Response {
-    let path = request.uri().path();
-    let authority = request
-        .uri()
-        .authority()
-        .map(|v| v.as_str())
-        .or_else(|| request.headers().get(http::header::HOST)?.to_str().ok());
-    let scope = runtime.scopes.values().find(|scope| {
-        let b = &scope.policy.binding;
-        request.method() == http::Method::POST
-            && b.routes.iter().any(|r| r == path)
-            && b.authority
-                .as_deref()
-                .is_none_or(|a| authority.is_some_and(|v| a.eq_ignore_ascii_case(v)))
-    });
-    if let Some(scope) = scope {
-        scope.ingress.observe_service(request, next).await
-    } else {
-        next.run(request).await
+    if request.method() == http::Method::POST {
+        if let Some(route) = GENERATION_ROUTES
+            .into_iter()
+            .find(|r| *r == request.uri().path())
+        {
+            return ingress::observe_routed(runtime, route, request, next).await;
+        }
     }
+    next.run(request).await
 }

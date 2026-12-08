@@ -573,13 +573,11 @@ pub async fn concurrency_limit_middleware(
                             response
                         }
                         Ok(Err(status)) => {
-                            if let Some(handle) = ingress::current() {
-                                handle.outcome(if status == StatusCode::REQUEST_TIMEOUT {
-                                    Outcome::Timeout
-                                } else {
-                                    Outcome::OtherFailure
-                                });
-                            }
+                            ingress::record_failure(if status == StatusCode::REQUEST_TIMEOUT {
+                                Outcome::Timeout
+                            } else {
+                                Outcome::OtherFailure
+                            });
                             warn!("Queue returned error status: {}", status);
                             // Dequeue for embeddings on error
                             if is_embeddings {
@@ -602,22 +600,18 @@ pub async fn concurrency_limit_middleware(
                     }
                 }
                 Err(error) => {
-                    if let Some(handle) = ingress::current() {
-                        handle.outcome(match error {
-                            mpsc::error::TrySendError::Full(_) => {
-                                Outcome::CapacityRejected(Attribution::Unattributed)
-                            }
-                            mpsc::error::TrySendError::Closed(_) => Outcome::OtherFailure,
-                        });
-                    }
+                    ingress::record_failure(match error {
+                        mpsc::error::TrySendError::Full(_) => {
+                            Outcome::CapacityRejected(Attribution::Unattributed)
+                        }
+                        mpsc::error::TrySendError::Closed(_) => Outcome::OtherFailure,
+                    });
                     warn!("Request queue unavailable, returning 429");
                     too_many_requests(&token_bucket).await
                 }
             }
         } else {
-            if let Some(handle) = ingress::current() {
-                handle.outcome(Outcome::CapacityRejected(Attribution::Unattributed));
-            }
+            ingress::record_failure(Outcome::CapacityRejected(Attribution::Unattributed));
             warn!("No tokens available and queuing is disabled, returning 429");
             too_many_requests(&token_bucket).await
         }

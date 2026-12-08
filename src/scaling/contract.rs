@@ -2,7 +2,7 @@
 //! milliseconds relative to a router epoch. An absent measurement is unknown.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     num::NonZeroU32,
     sync::atomic::{AtomicU64, Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -11,14 +11,16 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 mod engine;
-mod topology;
 use super::membership::{PodSource, ReservationEntry};
-use crate::routers::http::pd_types::PdEndpoint;
 pub use engine::*;
-pub use topology::Topology;
 
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
+
+    /// Convert the discovery owner's receipt instant to this clock's epoch.
+    fn monotonic_ms_at(&self, _receipt: Instant) -> Option<u64> {
+        None
+    }
 
     /// Map this router epoch's monotonic time to Unix milliseconds. A clock
     /// without a wall-time anchor can observe and replay, but cannot publish
@@ -48,6 +50,10 @@ impl Default for SystemClock {
 impl Clock for SystemClock {
     fn now_ms(&self) -> u64 {
         self.boot.elapsed().as_millis() as u64
+    }
+
+    fn monotonic_ms_at(&self, receipt: Instant) -> Option<u64> {
+        u64::try_from(receipt.checked_duration_since(self.boot)?.as_millis()).ok()
     }
 
     fn unix_timestamp_ms(&self, monotonic_ms: u64) -> Option<u64> {
@@ -89,6 +95,12 @@ pub struct ByRole<T> {
 }
 
 impl<T> ByRole<T> {
+    pub(crate) fn from_fn(mut value: impl FnMut(Role) -> T) -> Self {
+        Self {
+            prefill: value(Role::Prefill),
+            decode: value(Role::Decode),
+        }
+    }
     pub fn get(&self, role: Role) -> &T {
         match role {
             Role::Prefill => &self.prefill,
@@ -103,20 +115,28 @@ impl<T> ByRole<T> {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Capacities of one homogeneous deployment replica, measured at its SLO.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityProfile {
+    pub prefill_tps_capacity: f64,
+    pub decode_tps_capacity: f64,
+    pub decode_conc_capacity: f64,
+    pub target_kv_util: f64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReactiveConfig {
+    pub capacity: CapacityProfile,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StrategySpec {
     #[default]
     ObserveOnly,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PublicationMode {
-    #[default]
-    Shadow,
-    Pull,
-    Operator,
+    Reactive(ReactiveConfig),
 }
 
 fn default_dp_size() -> ByRole<NonZeroU32> {
@@ -126,28 +146,18 @@ fn default_dp_size() -> ByRole<NonZeroU32> {
     }
 }
 
-const GENERATION_ROUTES: [&str; 5] = [
+pub(crate) const GENERATION_ROUTES: [&str; 5] = [
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/responses",
     "/generate",
     "/inference/v1/generate",
 ];
-fn generation_routes() -> Vec<String> {
-    GENERATION_ROUTES.map(str::to_owned).to_vec()
-}
-
-/// Trusted deployment binding. Ingress is identifiable *before* admission
-/// from the listener's configured generation routes and optional HTTP authority.
-/// Overlapping bindings are rejected instead of counting a request twice.
+/// The canonical served model identifies one physical worker pool.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScopeBinding {
     pub model: String,
-    #[serde(default)]
-    pub authority: Option<String>,
-    #[serde(default = "generation_routes")]
-    pub routes: Vec<String>,
     #[serde(default = "default_dp_size")]
     pub dp_size: ByRole<NonZeroU32>,
 }
@@ -188,14 +198,6 @@ impl Default for ObservationPolicy {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GpuBudgetBounds {
-    pub gpus_per_unit: ByRole<NonZeroU32>,
-    pub min_total_gpus: u64,
-    pub max_total_gpus: u64,
-}
-
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DirectionTiming {
@@ -221,14 +223,11 @@ pub struct ControllerBounds {
     pub max_step_up: u32,
     #[serde(alias = "max_down_step")]
     pub max_step_down: u32,
-    pub gpu_budget: Option<GpuBudgetBounds>,
     pub settle_ms: u64,
     pub intent_ttl_ms: u64,
     pub timing: ByRole<RoleTiming>,
-    pub error_backoff_ms: u64,
     /// Operator assertion that the actuator coordinates removal of live units.
     pub drain_supported: bool,
-    pub topology: Topology,
 }
 
 impl Default for ControllerBounds {
@@ -244,23 +243,12 @@ impl Default for ControllerBounds {
             },
             max_step_up: 1,
             max_step_down: 1,
-            gpu_budget: None,
             settle_ms: 60_000,
             intent_ttl_ms: 30_000,
             timing: ByRole::default(),
-            error_backoff_ms: 30_000,
             drain_supported: false,
-            topology: Topology::default(),
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CapacityProfile {
-    pub revision: String,
-    pub model: String,
-    pub limits: ByRole<EngineLimits>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -276,14 +264,13 @@ pub struct ScopePolicy {
     pub bounds: ControllerBounds,
     #[serde(default)]
     pub strategy: StrategySpec,
-    #[serde(default)]
-    pub capacity_profile: Option<CapacityProfile>,
 }
 
 impl ScopePolicy {
     pub fn validate(&self) -> Result<(), String> {
         let binding = &self.binding;
         if self.id.is_empty()
+            || matches!(self.id.as_str(), "." | "..")
             || self.id.len() > 128
             || !self
                 .id
@@ -292,18 +279,8 @@ impl ScopePolicy {
         {
             return Err("invalid scaling scope id".into());
         }
-        if binding.model.trim().is_empty()
-            || binding.routes.is_empty()
-            || binding
-                .routes
-                .iter()
-                .any(|r| !GENERATION_ROUTES.contains(&r.as_str()))
-            || binding.routes.iter().collect::<BTreeSet<_>>().len() != binding.routes.len()
-            || binding.authority.as_deref().is_some_and(|host| {
-                host.parse::<http::uri::Authority>().is_err() || host.contains('@')
-            })
-        {
-            return Err(format!("invalid ingress binding for {}", self.id));
+        if binding.model.is_empty() || binding.model.trim() != binding.model {
+            return Err(format!("invalid canonical model for {}", self.id));
         }
         let obs = &self.observations;
         if self.slo.ttft_ms == 0
@@ -335,27 +312,21 @@ impl ScopePolicy {
                 self.id
             ));
         }
-        if let Some(gpu) = &b.gpu_budget {
-            let total = |units: ByRole<u32>| {
-                u128::from(units.prefill) * u128::from(gpu.gpus_per_unit.prefill.get())
-                    + u128::from(units.decode) * u128::from(gpu.gpus_per_unit.decode.get())
-            };
-            if gpu.min_total_gpus > gpu.max_total_gpus
-                || total(b.min_units) > u128::from(gpu.max_total_gpus)
-                || total(b.max_units) < u128::from(gpu.min_total_gpus)
+        if let StrategySpec::Reactive(config) = self.strategy {
+            let cap = config.capacity;
+            if ![
+                cap.prefill_tps_capacity,
+                cap.decode_tps_capacity,
+                cap.decode_conc_capacity,
+                cap.target_kv_util,
+            ]
+            .iter()
+            .all(|v| v.is_finite() && *v > 0.0)
+                || cap.target_kv_util > 1.0
             {
-                return Err(format!("infeasible GPU budget for {}", self.id));
+                return Err(format!("invalid calibrated capacity for {}", self.id));
             }
         }
-        if self.capacity_profile.as_ref().is_some_and(|profile| {
-            profile.revision.trim().is_empty() || profile.model != binding.model
-        }) {
-            return Err(format!(
-                "capacity profile must match scope model for {}",
-                self.id
-            ));
-        }
-        b.topology.validate(b)?;
         Ok(())
     }
 }
@@ -370,73 +341,6 @@ fn collection_interval() -> u64 {
     5_000
 }
 
-fn feedback_max_skew_ms() -> u64 {
-    30_000
-}
-
-/// Only the digest is retained. The credential is omitted from serialized config.
-#[derive(Clone)]
-pub struct OperatorToken([u8; 32]);
-
-impl std::fmt::Debug for OperatorToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("OperatorToken([redacted])")
-    }
-}
-
-impl std::str::FromStr for OperatorToken {
-    type Err = &'static str;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        use sha2::{Digest, Sha256};
-        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err("operator_bearer_token must be a nonempty bearer credential");
-        }
-        Ok(Self(Sha256::digest(value.as_bytes()).into()))
-    }
-}
-
-impl<'de> Deserialize<'de> for OperatorToken {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(serde::de::Error::custom)
-    }
-}
-
-impl OperatorToken {
-    pub(crate) fn matches(&self, candidate: &str) -> bool {
-        use sha2::{Digest, Sha256};
-        self.0 == <[u8; 32]>::from(Sha256::digest(candidate.as_bytes()))
-    }
-}
-
-/// Explicit selectors also permit observing Pods when routing uses static
-/// registration or ZMQ discovery. The scaling watcher never registers workers.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct PodWatchConfig {
-    pub namespace: Option<String>,
-    pub port: Option<std::num::NonZeroU16>,
-    pub prefill_selector: HashMap<String, String>,
-    pub decode_selector: HashMap<String, String>,
-}
-
-impl From<PodWatchConfig> for crate::service_discovery::ServiceDiscoveryConfig {
-    fn from(config: PodWatchConfig) -> Self {
-        let defaults = Self::default();
-        Self {
-            enabled: true,
-            pd_mode: true,
-            namespace: config.namespace,
-            port: config.port.map_or(defaults.port, |port| port.get()),
-            prefill_selector: config.prefill_selector,
-            decode_selector: config.decode_selector,
-            ..defaults
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScalingConfig {
@@ -445,20 +349,13 @@ pub struct ScalingConfig {
     #[serde(default = "schema_version")]
     pub schema_version: String,
     #[serde(default)]
-    pub publication_mode: PublicationMode,
-    /// When present, only this credential may write operator feedback.
-    #[serde(default, skip_serializing)]
-    pub operator_bearer_token: Option<OperatorToken>,
-    #[serde(default = "feedback_max_skew_ms")]
-    pub feedback_max_skew_ms: u64,
+    pub actuation_enabled: bool,
     #[serde(default = "collection_interval")]
     pub interval_ms: u64,
     /// Keys are worker base URLs (without a DP suffix). gRPC workers must
     /// explicitly name their HTTP metrics origin.
     #[serde(default)]
     pub metrics_bases: BTreeMap<String, String>,
-    #[serde(default)]
-    pub pod_watch: Option<PodWatchConfig>,
     #[serde(default)]
     pub scopes: Vec<ScopePolicy>,
 }
@@ -473,20 +370,6 @@ impl ScalingConfig {
                 "scaling needs schema v1, a positive collection interval and at least one scope"
                     .into(),
             );
-        }
-        if self.pod_watch.as_ref().is_some_and(|watch| {
-            (watch.prefill_selector.is_empty() && watch.decode_selector.is_empty())
-                || watch
-                    .namespace
-                    .as_deref()
-                    .is_some_and(|ns| ns.trim().is_empty())
-                || watch
-                    .prefill_selector
-                    .keys()
-                    .chain(watch.decode_selector.keys())
-                    .any(|key| key.trim().is_empty())
-        }) {
-            return Err("pod_watch requires a role selector and valid selector keys".into());
         }
         for (worker, metrics) in &self.metrics_bases {
             for (value, schemes) in [
@@ -505,26 +388,15 @@ impl ScalingConfig {
                 }
             }
         }
-        for (i, scope) in self.scopes.iter().enumerate() {
+        let mut ids = BTreeSet::new();
+        let mut models = BTreeSet::new();
+        for scope in &self.scopes {
             scope.validate()?;
-            for other in &self.scopes[..i] {
-                let same_authority = match (&scope.binding.authority, &other.binding.authority) {
-                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                    _ => true,
-                };
-                if scope.id == other.id
-                    || (same_authority
-                        && scope
-                            .binding
-                            .routes
-                            .iter()
-                            .any(|r| other.binding.routes.contains(r)))
-                {
-                    return Err(format!(
-                        "duplicate id or overlapping ingress bindings: {}, {}",
-                        scope.id, other.id
-                    ));
-                }
+            if !ids.insert(&scope.id) || !models.insert(&scope.binding.model) {
+                return Err(format!(
+                    "duplicate scope id or physical model pool: {}",
+                    scope.id
+                ));
             }
         }
         Ok(())
@@ -594,17 +466,32 @@ impl Outcomes {
     pub fn count(&self, outcome: Outcome) -> u64 {
         *self.clone().leaf(outcome)
     }
+    pub(crate) fn series(&self) -> [(&'static str, u64); 10] {
+        [
+            ("met", self.met),
+            ("violated", self.violated),
+            ("unobservable", self.unobservable),
+            ("capacity_prefill", self.capacity_prefill),
+            ("capacity_decode", self.capacity_decode),
+            ("capacity_unattributed", self.capacity_unattributed),
+            ("timeout", self.timeout),
+            ("cancelled", self.cancelled),
+            ("other_failure", self.other_failure),
+            ("indeterminate", self.indeterminate),
+        ]
+    }
+
     pub fn total(&self) -> u64 {
-        self.met
-            + self.violated
-            + self.unobservable
-            + self.capacity_prefill
-            + self.capacity_decode
-            + self.capacity_unattributed
-            + self.timeout
-            + self.cancelled
-            + self.other_failure
-            + self.indeterminate
+        self.series().iter().map(|(_, count)| count).sum()
+    }
+
+    pub(crate) fn attainment(&self) -> Option<f64> {
+        let judged = self.met + self.violated;
+        (judged > 0).then(|| self.met as f64 / judged as f64)
+    }
+
+    pub(crate) fn goodput_rps(&self, elapsed_ms: u64) -> Option<f64> {
+        (elapsed_ms > 0).then(|| self.met as f64 * 1000.0 / elapsed_ms as f64)
     }
 }
 
@@ -612,14 +499,14 @@ impl Outcomes {
 pub struct PrefillOfferWindow {
     pub exact_requests: u64,
     pub exact_prompt_tokens: u64,
-    pub byte_proxy_requests: u64,
-    pub prompt_utf8_bytes: u64,
+    pub pure_text_requests: u64,
+    pub non_text_carry: bool,
     pub unknown_requests: u64,
 }
 
 impl PrefillOfferWindow {
     pub fn requests(&self) -> u64 {
-        self.exact_requests + self.byte_proxy_requests + self.unknown_requests
+        self.exact_requests + self.pure_text_requests + self.unknown_requests
     }
 }
 
@@ -629,13 +516,6 @@ pub struct HistogramBins {
     pub upper_bounds_ms: Vec<u64>,
     pub counts: Vec<u64>,
     pub slo_ms: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct Quantile {
-    pub lower_ms: u64,
-    pub upper_ms: Option<u64>,
-    pub estimate_ms: Option<f64>,
 }
 
 impl HistogramBins {
@@ -665,28 +545,13 @@ impl HistogramBins {
     pub fn over(&self) -> u64 {
         self.sample_count() - self.within()
     }
-    pub fn quantile(&self, q: f64) -> Option<Quantile> {
-        let count = self.sample_count();
-        if count == 0 || !(0.0 < q && q <= 1.0) {
-            return None;
-        }
-        let rank = (q * count as f64).ceil() as u64;
-        let mut prior = 0;
-        for (i, &n) in self.counts.iter().enumerate() {
-            if prior + n >= rank {
-                let lower = i.checked_sub(1).map_or(0, |j| self.upper_bounds_ms[j]);
-                let upper = self.upper_bounds_ms.get(i).copied();
-                return Some(Quantile {
-                    lower_ms: lower,
-                    upper_ms: upper,
-                    estimate_ms: upper.map(|u| {
-                        lower as f64 + (u - lower) as f64 * (rank - prior) as f64 / n as f64
-                    }),
-                });
-            }
-            prior += n;
-        }
-        None
+    pub fn quantile_seconds(&self, q: f64, min_samples: u64) -> Option<f64> {
+        engine::bucket_quantile(
+            self.upper_bounds_ms.iter().map(|&ms| ms as f64 / 1000.0),
+            &self.counts,
+            q,
+            min_samples,
+        )
     }
 }
 
@@ -703,6 +568,8 @@ pub struct IngressWindow {
     pub overdue_first_output_now: u64,
     pub overdue_output_gap_now: u64,
 }
+
+pub type RouteWindows = BTreeMap<&'static str, IngressWindow>;
 
 impl IngressWindow {
     pub fn empty(slo: SloSpec) -> Self {
@@ -733,6 +600,7 @@ pub enum Lifecycle {
     Draining,
     Unhealthy,
     Missing,
+    Unreachable,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -764,6 +632,8 @@ pub struct Snapshot {
     pub start_ms: u64,
     pub end_ms: u64,
     pub ingress: IngressWindow,
+    pub routes: RouteWindows,
+    pub unattributed_capacity_pressure: bool,
     /// Receipt from the Router ingress window cut. Empty observed windows
     /// can prove idle; a missing heartbeat cannot.
     pub ingress_observed_at_ms: Option<u64>,
@@ -771,264 +641,139 @@ pub struct Snapshot {
     pub membership_observed_at_ms: Option<u64>,
     pub pod_source: PodSource,
     pub reservations: Vec<ReservationEntry>,
-    pub allowed_pairs: Option<Vec<(PdEndpoint, PdEndpoint)>>,
-}
-
-#[derive(Debug, Default, Clone, Copy, Serialize)]
-pub struct Coverage {
-    pub numerator: u64,
-    pub denominator: u64,
-}
-
-#[derive(Debug, Default, Clone, Serialize)]
-pub struct RoleSummary {
-    pub complete_units: u64,
-    pub partial_units: u64,
-    pub routable: Coverage,
-    pub fresh_metrics: Coverage,
-    pub fresh_capabilities: Coverage,
-    pub oldest_metrics_age_ms: Option<u64>,
-    pub oldest_capabilities_age_ms: Option<u64>,
-    /// Each rate is the sum over the slots with a fresh, aligned counter
-    /// interval. Missing deltas do not contribute zero throughput.
-    pub prompt_rate_coverage: Coverage,
-    pub generation_rate_coverage: Coverage,
-    pub prompt_tokens_per_second: Option<f64>,
-    pub generation_tokens_per_second: Option<f64>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ScopeSummary<'a> {
-    pub start_ms: u64,
-    pub end_ms: u64,
-    pub live_end: u64,
-    pub ingress: &'a IngressWindow,
-    pub ingress_age_ms: Option<u64>,
-    pub units: ByRole<RoleSummary>,
-    pub membership_age_ms: Option<u64>,
-    pub pod_age_ms: Option<u64>,
-    pub observed_goodput_per_second: Option<f64>,
-    pub arrivals_per_second: Option<f64>,
-    pub first_output_quantile: Option<Quantile>,
-    pub output_gap_quantile: Option<Quantile>,
+    pub static_pairs_configured: bool,
 }
 
 impl Snapshot {
-    pub fn summary(&self, policy: &ObservationPolicy) -> ScopeSummary<'_> {
-        let mut units = ByRole::<RoleSummary>::default();
-        for unit in &self.units {
-            let summary = units.get_mut(unit.role);
-            if !unit.engines.is_empty()
-                && unit.engines.iter().all(|e| {
-                    e.lifecycle == Lifecycle::Routable
-                        && e.telemetry.model_eligible != Some(false)
-                        && self
-                            .age(e.telemetry.observed_at_ms)
-                            .is_some_and(|age| age <= policy.max_source_age_ms)
-                })
-            {
-                summary.complete_units += 1;
-            } else {
-                summary.partial_units += 1;
-            }
-            for engine in &unit.engines {
-                summary.routable.denominator += 1;
-                summary.routable.numerator += u64::from(
-                    engine.lifecycle == Lifecycle::Routable
-                        && engine.telemetry.model_eligible != Some(false),
-                );
-                let t = &engine.telemetry;
-                let fresh = |stamp| {
-                    self.age(stamp)
-                        .is_some_and(|age| age <= policy.max_source_age_ms)
-                };
-                summary.fresh_metrics.denominator += 1;
-                summary.prompt_rate_coverage.denominator += 1;
-                summary.generation_rate_coverage.denominator += 1;
-                summary.fresh_metrics.numerator += u64::from(fresh(t.observed_at_ms));
-                summary.fresh_capabilities.denominator += 1;
-                summary.fresh_capabilities.numerator +=
-                    u64::from(fresh(t.capabilities_observed_at_ms()));
-                summary.oldest_metrics_age_ms = summary
-                    .oldest_metrics_age_ms
-                    .max(self.age(t.observed_at_ms));
-                summary.oldest_capabilities_age_ms = summary
-                    .oldest_capabilities_age_ms
-                    .max(self.age(t.capabilities_observed_at_ms()));
-                if let (Some(d), Some(elapsed)) = (
-                    &t.token_deltas,
-                    t.observed_at_ms
-                        .zip(t.interval_start_ms)
-                        .and_then(|(end, start)| end.checked_sub(start)),
-                ) {
-                    if elapsed > 0 && fresh(t.observed_at_ms) {
-                        for (rate, coverage, delta) in [
-                            (
-                                &mut summary.prompt_tokens_per_second,
-                                &mut summary.prompt_rate_coverage,
-                                d.prompt_total_delta,
-                            ),
-                            (
-                                &mut summary.generation_tokens_per_second,
-                                &mut summary.generation_rate_coverage,
-                                d.generation_delta,
-                            ),
-                        ] {
-                            if let Some(n) = delta {
-                                coverage.numerator += 1;
-                                *rate.get_or_insert(0.0) += n as f64 * 1000.0 / elapsed as f64;
-                            }
-                        }
-                    }
-                }
-            }
+    pub(crate) fn empty(policy: &ScopePolicy, epoch: uuid::Uuid, now: u64) -> Self {
+        Self {
+            key: SnapshotKey {
+                scope: policy.id.clone(),
+                router_epoch: epoch,
+                sequence: 0,
+            },
+            start_ms: now,
+            end_ms: now,
+            ingress: IngressWindow::empty(policy.slo),
+            routes: BTreeMap::new(),
+            unattributed_capacity_pressure: false,
+            ingress_observed_at_ms: None,
+            units: vec![],
+            reservations: vec![],
+            static_pairs_configured: false,
+            pod_source: Default::default(),
+            membership_observed_at_ms: None,
         }
-        let elapsed = self.end_ms - self.start_ms;
-        let rate = |count: u64| (elapsed > 0).then(|| count as f64 * 1000.0 / elapsed as f64);
-        ScopeSummary {
-            start_ms: self.start_ms,
-            end_ms: self.end_ms,
-            ingress: &self.ingress,
-            ingress_age_ms: self.age(self.ingress_observed_at_ms),
-            live_end: self.ingress.live_end(),
-            units,
-            membership_age_ms: self.age(self.membership_observed_at_ms),
-            pod_age_ms: self.age(self.pod_source.observed_at_ms),
-            observed_goodput_per_second: rate(self.ingress.outcomes.met),
-            arrivals_per_second: rate(self.ingress.arrivals),
-            first_output_quantile: self.ingress.first_output.quantile(policy.quantile),
-            output_gap_quantile: self.ingress.output_gap.quantile(policy.quantile),
-        }
-    }
-    fn age(&self, stamp: Option<u64>) -> Option<u64> {
-        self.end_ms.checked_sub(stamp?)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RoleProposal {
+pub enum BlockReason {
+    InvalidSnapshot,
+    StaleMembership,
+    StaleIngress,
+    PartialUnit,
+    InsufficientEvidence,
+    InsufficientHeadroom,
+    DrainUnsupported,
+    Stabilizing,
+    Cooldown,
+    UnitBounds,
+    PairReachabilityUnknown,
+    Expired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    ObserveOnly,
     Hold,
-    Insufficient,
-    Delta(i32),
+    Demand,
+    CapacityPressure,
+    TtftBurn,
+    Headroom,
+    Blocked(BlockReason),
 }
 
+/// Absolute physical units. A missing target withdraws the role's recommendation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Proposal {
-    Independent(ByRole<RoleProposal>),
-    JointExact(ByRole<u32>),
+pub struct RoleRecommendation {
+    pub target_units: Option<u32>,
+    pub reason: Reason,
+}
+
+impl RoleRecommendation {
+    pub fn hold(reason: Reason) -> Self {
+        Self {
+            target_units: None,
+            reason,
+        }
+    }
 }
 
 pub trait ScalingStrategy: Send + Sync {
-    fn propose(&self, snapshot: &Snapshot, policy: &ScopePolicy) -> Proposal;
+    /// Each strategy establishes workload headroom for its scale-in proposals.
+    fn propose(&self, snapshot: &Snapshot, policy: &ScopePolicy) -> ByRole<RoleRecommendation>;
 }
 
 pub struct ObserveOnly;
 impl ScalingStrategy for ObserveOnly {
-    fn propose(&self, _: &Snapshot, _: &ScopePolicy) -> Proposal {
-        Proposal::Independent(ByRole {
-            prefill: RoleProposal::Hold,
-            decode: RoleProposal::Hold,
-        })
+    fn propose(&self, _: &Snapshot, _: &ScopePolicy) -> ByRole<RoleRecommendation> {
+        let hold = RoleRecommendation::hold(Reason::ObserveOnly);
+        ByRole {
+            prefill: hold,
+            decode: hold,
+        }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Intent {
-    pub intent_id: uuid::Uuid,
-    /// Monotonic per scope and epoch. Renewals retain this sequence.
-    pub sequence: u64,
-    /// Latest snapshot that warranted this lease.
-    pub basis: SnapshotKey,
-    pub base_units: ByRole<u32>,
-    pub target_units: ByRole<u32>,
-    pub issued_at_ms: u64,
-    pub valid_until_ms: u64,
-}
-
-impl Intent {
-    pub fn is_valid_at(&self, now_ms: u64) -> bool {
-        self.issued_at_ms <= now_ms && now_ms < self.valid_until_ms
-    }
-}
-
-/// A read-only desired count, independent of how many units are routable.
-/// A missing role carries no update. Each known count retains its own receipt time.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PlatformObservation {
-    pub desired_units: ByRole<Option<u32>>,
-    pub observed_at_ms: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActuatorStatus {
-    Accepted,
-    Applied,
-    Failed,
-    Conflict,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ActuatorFeedback {
-    pub router_epoch: uuid::Uuid,
-    pub intent_id: uuid::Uuid,
-    pub sequence: u64,
-    pub observed_at_ms: u64,
-    pub status: ActuatorStatus,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct ControlInput {
-    pub platform: Option<PlatformObservation>,
-    pub feedback: Option<ActuatorFeedback>,
-}
-
-/// Physical readiness and inventory are independent of scrape coverage. The
-/// effective pair also accounts for the platform and outstanding intent.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct RolloutStatus {
-    pub ready_units: ByRole<u32>,
-    pub observed_units: ByRole<u32>,
-    pub desired_units: ByRole<Option<u32>>,
-    pub effective_units: ByRole<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(tag = "reason", content = "role", rename_all = "snake_case")]
-pub enum BlockReason {
-    InvalidSnapshot,
-    AwaitingObservation,
-    StaleMembership,
-    StaleIngress,
-    StalePlatform(Role),
-    PartialUnit(Role),
-    RolloutInFlight(Role),
-    InsufficientEvidence(Role),
-    InsufficientDemand(Role),
-    InsufficientHeadroom(Role),
-    IncompleteTelemetry(Role),
-    IdleUnconfirmed,
-    DrainUnsupported(Role),
-    Stabilizing(Role),
-    Cooldown(Role),
-    ActuatorBackoff,
-    ActiveIntent,
-    UnitBounds,
-    StepLimit,
-    GpuBudget,
-    Topology,
+pub struct RoleDecision {
+    #[serde(flatten)]
+    pub recommendation: RoleRecommendation,
+    pub valid_until_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
-pub enum Decision {
-    Hold,
-    Blocked(BlockReason),
-    Recommend(Intent),
+impl RoleDecision {
+    pub(crate) fn blocked(reason: BlockReason) -> Self {
+        Self::hold(Reason::Blocked(reason))
+    }
+    pub(crate) fn hold(reason: Reason) -> Self {
+        Self {
+            recommendation: RoleRecommendation::hold(reason),
+            valid_until_ms: None,
+        }
+    }
+
+    pub fn at(self, now_ms: u64) -> Self {
+        if self.valid_until_ms.is_some_and(|until| now_ms >= until) {
+            Self::hold(Reason::Blocked(BlockReason::Expired))
+        } else {
+            self
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ReplicaChange {
+    pub previous_inventory_units: u32,
+    pub previous_routable_units: u32,
+    pub observed_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct UnitObservation {
+    pub inventory_units: u32,
+    pub routable_units: u32,
+    pub observed_at_ms: Option<u64>,
+    pub last_change: Option<ReplicaChange>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Evaluation {
+    pub recommendation: ByRole<RoleDecision>,
+    pub observed: ByRole<UnitObservation>,
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]

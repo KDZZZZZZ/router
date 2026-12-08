@@ -672,6 +672,14 @@ pub(super) async fn execute(
     let mut dispatch = completion.dispatch().clone();
     let d = targets.iter().find(|t| t.id == dispatch.target_id)?;
     let (p, prefill_worker) = prefills.get(policy_prefill)?;
+    let model = request.get("model").and_then(Value::as_str);
+    let targets_live = || {
+        runtime.worker_registry.revision() == topology_revision
+            && runtime.workers_are_live(prefill_worker, &decode_worker, model)
+    };
+    if !targets_live() {
+        return Some(Err("Program P/D target changed after admission".into()));
+    }
     // Capability failure is a conservative fallback to the native path, never a
     // warm/local guess.
     let (de, pe) = match tokio::join!(
@@ -714,6 +722,11 @@ pub(super) async fn execute(
             .as_ref()
             .is_some_and(|c| c.source == *d && c.engine == de)
     {
+        if !targets_live() {
+            return Some(Err(
+                "Program target changed before local prefix probe".into()
+            ));
+        }
         local_prefix(
             client,
             d,
@@ -831,7 +844,7 @@ pub(super) async fn execute(
     // the published PD occupancy metrics see Program traffic too.
     // admit_bound charges PdLoadManager and attaches the workers itself, so
     // do not attach again: finish/Drop decrement exactly once.
-    let attempt = pd_load.admit_bound(prefill_worker.clone(), decode_worker);
+    let attempt = pd_load.admit_bound(prefill_worker.clone(), decode_worker.clone());
     let result = async {
         let d_params = if route == PdPath::LocalAppend {
             attempt.finish_prefill();
@@ -840,11 +853,8 @@ pub(super) async fn execute(
             let permit = observe_program_wait(runtime.reserve_prefill(&p.id))
                 .await
                 .map_err(|_| "P capacity timeout")?;
-            if runtime.worker_registry.revision() != topology_revision
-                || warm_remote
-                    .identify(client, p, headers, topology_revision)
-                    .await?
-                    != pe
+            if warm_remote.identify(client, p, headers, topology_revision).await? != pe
+                || !targets_live()
             {
                 warm_remote.invalidate_target(&p.base_url, p.dp_rank);
                 return Err("P epoch changed after capacity wait".into());
@@ -885,6 +895,9 @@ pub(super) async fn execute(
                     Ok(_) => false,
                 };
             if retry_cold {
+                if !targets_live() {
+                    return Err("Program target changed before warm read retry".into());
+                }
                 dispatch = completion
                     .restart_pd_attempt()
                     .ok_or("Cold retry resource recheck failed")?;
@@ -948,8 +961,8 @@ pub(super) async fn execute(
             params
         };
         // Revalidate endpoint epochs after P waiting/compute and before D dispatch.
-        if runtime.worker_registry.revision() != topology_revision
-            || warm_remote.identify(client, d, headers, topology_revision).await? != de
+        if warm_remote.identify(client, d, headers, topology_revision).await? != de
+            || !targets_live()
         {
             warm_remote.invalidate_target(&d.base_url, d.dp_rank);
             return Err("D epoch changed before dispatch".into());
@@ -1032,13 +1045,13 @@ pub(super) async fn execute(
                 Ok(p) => p,
                 Err(_) => return Some(Err(error)),
             };
-            if runtime.worker_registry.revision() != topology_revision
-                || warm_remote
-                    .identify(client, p, headers, topology_revision)
-                    .await
-                    .as_ref()
-                    .ok()
-                    != Some(&pe)
+            if warm_remote
+                .identify(client, p, headers, topology_revision)
+                .await
+                .as_ref()
+                .ok()
+                != Some(&pe)
+                || !targets_live()
             {
                 return Some(Err("P epoch changed before local cold retry".into()));
             }
@@ -1075,11 +1088,11 @@ pub(super) async fn execute(
                     warm_remote.invalidate_target(&p.base_url, p.dp_rank);
                     return Err("P retry response instance epoch mismatch".into());
                 }
-                if runtime.worker_registry.revision() != topology_revision
-                    || warm_remote
-                        .identify(client, d, headers, topology_revision)
-                        .await?
-                        != de
+                if warm_remote
+                    .identify(client, d, headers, topology_revision)
+                    .await?
+                    != de
+                    || !targets_live()
                 {
                     warm_remote.invalidate_target(&d.base_url, d.dp_rank);
                     return Err("D epoch changed during cold fallback".into());

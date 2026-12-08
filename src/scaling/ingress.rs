@@ -5,8 +5,8 @@ use std::{
     convert::Infallible,
     future::{poll_fn, Future},
     sync::{
-        atomic::{AtomicU16, AtomicU64, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
+        Arc, OnceLock,
     },
     task::Poll,
     time::Duration,
@@ -17,7 +17,6 @@ use axum::{
     response::Response,
 };
 use http::{HeaderMap, Request, StatusCode};
-use parking_lot::Mutex;
 use tower::{service_fn, Service, ServiceExt};
 use tower_http::{
     classify::{ClassifiedResponse, ClassifyEos, ClassifyResponse, SharedClassifier},
@@ -25,12 +24,86 @@ use tower_http::{
 };
 use tracing::Span;
 
-use super::contract::{Clock, IngressWindow, Outcome, PrefillOfferWindow, SloSpec, SloVerdict};
+use super::{
+    contract::{
+        Clock, IngressWindow, Outcome, RouteWindows, SloSpec, SloVerdict, GENERATION_ROUTES,
+    },
+    frames::PromptMeasure,
+    ScalingRuntime,
+};
+use parking_lot::Mutex;
 
-tokio::task_local! { static REQUEST: RequestHandle; }
+// Capture arrival before admission. Only the concrete P/D dispatch knows which pool owns it.
+tokio::task_local! { static REQUEST: Arc<Binding>; }
+
+struct Admission {
+    runtime: Arc<ScalingRuntime>,
+    route: &'static str,
+    arrived_ms: u64,
+    unowned: OnceLock<()>,
+}
+impl Drop for Admission {
+    fn drop(&mut self) {
+        if self.unowned.get().is_some() {
+            self.runtime.unassigned_work(false);
+        }
+    }
+}
+struct Binding {
+    handle: OnceLock<RequestHandle>,
+    admission: Option<Admission>,
+    early_failure: Mutex<Option<Outcome>>,
+}
+
+impl Binding {
+    fn bind(&self, model: Option<&str>) {
+        let (Some(admission), Some(model)) = (&self.admission, model) else {
+            return;
+        };
+        if let Some(scope) = admission.runtime.collection.scopes.get(model) {
+            self.handle
+                .get_or_init(|| scope.ingress.begin(admission.route, admission.arrived_ms));
+        }
+    }
+}
+
+pub(crate) fn bind_model(model: Option<&str>) {
+    let _ = REQUEST.try_with(|binding| binding.bind(model));
+}
+
+/// A model-less request can still be attributed when both selected workers advertise
+/// the same model. While ownership is ambiguous it cannot prove scale-in headroom.
+pub(crate) fn bind_selected(
+    model: Option<&str>,
+    prefill: &dyn crate::core::Worker,
+    decode: &dyn crate::core::Worker,
+) {
+    let _ = REQUEST.try_with(|binding| {
+        if binding.handle.get().is_some() {
+            return;
+        }
+        let actual = model.or_else(|| {
+            let p = prefill.model_id();
+            (p != "unknown" && p == decode.model_id()).then_some(p)
+        });
+        binding.bind(actual);
+        if binding.handle.get().is_none() {
+            if let Some(a) = &binding.admission {
+                a.unowned.get_or_init(|| a.runtime.unassigned_work(true));
+            }
+        }
+    });
+}
 
 pub(crate) fn current() -> Option<RequestHandle> {
-    REQUEST.try_with(Clone::clone).ok()
+    REQUEST.try_with(|b| b.handle.get().cloned()).ok().flatten()
+}
+
+pub(crate) fn record_failure(outcome: Outcome) {
+    let _ = REQUEST.try_with(|b| match b.handle.get() {
+        Some(handle) => handle.outcome(outcome),
+        None => *b.early_failure.lock() = Some(outcome),
+    });
 }
 
 /// Observe transport EOF/errors regardless of HTTP or application-level headers.
@@ -62,11 +135,13 @@ enum StreamState {
     Failed(Outcome),
 }
 
+#[derive(Default)]
 struct LiveRequest {
+    route: &'static str,
     started_ms: u64,
     last_output_ms: Option<u64>,
     violated: bool,
-    offered: bool,
+    offered: Option<PromptMeasure>,
     waiters: usize,
     stream: StreamState,
     failure: Option<Outcome>,
@@ -76,6 +151,19 @@ struct State {
     next_id: u64,
     live: HashMap<u64, LiveRequest>,
     window: IngressWindow,
+    routes: RouteWindows,
+}
+impl State {
+    fn windows(&mut self, route: &str) -> impl Iterator<Item = &mut IngressWindow> {
+        std::iter::once(&mut self.window).chain(self.routes.get_mut(route))
+    }
+}
+
+fn empty_routes(slo: SloSpec) -> RouteWindows {
+    GENERATION_ROUTES
+        .into_iter()
+        .map(|route| (route, IngressWindow::empty(slo)))
+        .collect()
 }
 
 pub struct Ingress {
@@ -93,30 +181,30 @@ impl Ingress {
                 next_id: 0,
                 live: HashMap::new(),
                 window: IngressWindow::empty(slo),
+                routes: empty_routes(slo),
             }),
         })
     }
 
-    fn begin(self: &Arc<Self>) -> RequestHandle {
+    fn begin(self: &Arc<Self>, route: &'static str, started_ms: u64) -> RequestHandle {
         let mut state = self.state.lock();
         let id = state.next_id;
         state.next_id += 1;
-        state.window.arrivals += 1;
+        for window in state.windows(route) {
+            window.arrivals += 1;
+        }
         state.live.insert(
             id,
             LiveRequest {
-                started_ms: self.clock.now_ms(),
-                last_output_ms: None,
-                violated: false,
-                offered: false,
-                waiters: 0,
-                stream: StreamState::Unary,
-                failure: None,
+                started_ms,
+                route,
+                ..Default::default()
             },
         );
         RequestHandle {
             ingress: self.clone(),
             id,
+            route,
         }
     }
 
@@ -126,100 +214,143 @@ impl Ingress {
         self.cut().1
     }
 
-    pub(crate) fn cut(&self) -> (u64, IngressWindow) {
+    pub(crate) fn cut(&self) -> (u64, IngressWindow, RouteWindows) {
         let mut state = self.state.lock();
         let now = self.clock.now_ms();
         let mut window = std::mem::replace(&mut state.window, IngressWindow::empty(self.slo));
+        let mut routes = std::mem::replace(&mut state.routes, empty_routes(self.slo));
         for live in state.live.values() {
-            window.queued_now += u64::from(live.waiters > 0);
-            if matches!(
-                live.stream,
-                StreamState::Complete | StreamState::Failed(_) | StreamState::Opaque
-            ) {
-                continue;
+            for window in std::iter::once(&mut window).chain(routes.get_mut(live.route)) {
+                window.queued_now += u64::from(live.waiters > 0);
+                if matches!(
+                    live.stream,
+                    StreamState::Complete | StreamState::Failed(_) | StreamState::Opaque
+                ) {
+                    continue;
+                }
+                if let Some(last) = live.last_output_ms {
+                    window.overdue_output_gap_now +=
+                        u64::from(now.saturating_sub(last) > self.slo.itl_ms);
+                } else {
+                    window.overdue_first_output_now +=
+                        u64::from(now.saturating_sub(live.started_ms) > self.slo.ttft_ms);
+                }
             }
-            if let Some(last) = live.last_output_ms {
-                window.overdue_output_gap_now +=
-                    u64::from(now.saturating_sub(last) > self.slo.itl_ms);
-            } else {
-                window.overdue_first_output_now +=
-                    u64::from(now.saturating_sub(live.started_ms) > self.slo.ttft_ms);
-            }
+        }
+        // The worker scrape can finish before the ingress cut. Carry both recent
+        // non-text offers and older P-sends still in flight into the next cohort.
+        state.window.prefill_offers.non_text_carry = window.prefill_offers.exact_requests > 0
+            || window.prefill_offers.unknown_requests > 0
+            || state.live.values().any(|r| {
+                matches!(
+                    r.offered,
+                    Some(PromptMeasure::Tokens(_) | PromptMeasure::Unknown)
+                )
+            });
+        for (route, closed) in &routes {
+            state.routes.get_mut(route).expect("fixed route").live_start = closed.live_end();
         }
         state.window.live_start = state.live.len() as u64;
         debug_assert_eq!(window.live_end(), state.window.live_start);
-        (now, window)
+        (now, window, routes)
     }
 
     pub async fn observe(self: &Arc<Self>, future: impl Future<Output = Response>) -> Response {
+        let binding = Binding {
+            handle: self.begin("", self.clock.now_ms()).into(),
+            admission: None,
+            early_failure: Default::default(),
+        };
         let mut once = Some(future);
         let service = service_fn(move |_: Request<Body>| {
-            let future = once.take().expect("one ingress service call");
-            async move { Ok::<_, Infallible>(future.await) }
+            let call = once.take().expect("one ingress service call");
+            async move { Ok::<_, Infallible>(call.await) }
         });
-        self.observe_service(Request::new(Body::empty()), service)
-            .await
+        observe(binding, Request::new(Body::empty()), service).await
     }
+}
 
-    pub(crate) async fn observe_service<S>(
-        self: &Arc<Self>,
-        request: Request<Body>,
-        next: S,
-    ) -> Response
-    where
-        S: Service<Request<Body>, Response = Response, Error = Infallible>,
-    {
-        let handle = self.begin();
-        let completion = Arc::new(Completion::new(handle.clone()));
-        // Tower's body observer forwards data, trailers, size hints and stream
-        // errors. Its cloned callbacks own the guard even before the first poll.
-        let headers = completion.clone();
-        let chunks = completion.clone();
-        let eof = completion.clone();
-        let error = completion;
-        let service = Trace::new(next, SharedClassifier::new(BodyEnd))
-            .make_span_with(|_: &Request<Body>| Span::none())
-            .on_request(())
-            .on_response(move |response: &Response, _: Duration, _: &Span| {
-                // An ordinary unary reply has finished generating at headers.
-                // Its body can still be live while the client consumes it.
-                let eof = response.body().is_end_stream();
-                headers.handle.update(|live| {
+pub(crate) async fn observe_routed(
+    runtime: Arc<ScalingRuntime>,
+    route: &'static str,
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let arrived_ms = runtime.collection.clock.now_ms();
+    let binding = Binding {
+        handle: OnceLock::new(),
+        admission: Some(Admission {
+            runtime,
+            route,
+            arrived_ms,
+            unowned: OnceLock::new(),
+        }),
+        early_failure: Default::default(),
+    };
+    observe(binding, request, next).await
+}
+
+async fn observe<S>(binding: Binding, request: Request<Body>, next: S) -> Response
+where
+    S: Service<Request<Body>, Response = Response, Error = Infallible>,
+{
+    let binding = Arc::new(binding);
+    let completion = Arc::new(Completion {
+        binding: binding.clone(),
+        finished: false.into(),
+        status: 0.into(),
+        remaining: u64::MAX.into(),
+    });
+    // Tower's body observer forwards data, trailers, size hints and stream
+    // errors. Its cloned callbacks own the guard even before the first poll.
+    let headers = completion.clone();
+    let chunks = completion.clone();
+    let eof = completion.clone();
+    let error = completion;
+    let service = Trace::new(next, SharedClassifier::new(BodyEnd))
+        .make_span_with(|_: &Request<Body>| Span::none())
+        .on_request(())
+        .on_response(move |response: &Response, _: Duration, _: &Span| {
+            // An ordinary unary reply has finished generating at headers.
+            // Its body can still be live while the client consumes it.
+            let eof = response.body().is_end_stream();
+            if let Some(handle) = headers.binding.handle.get() {
+                handle.update(|live| {
                     if matches!(live.stream, StreamState::Unary) {
                         live.stream = StreamState::Complete;
                     }
                 });
-                headers
-                    .status
-                    .store(response.status().as_u16(), Ordering::Relaxed);
-                headers.remaining.store(
-                    if eof {
-                        0
-                    } else {
-                        response.body().size_hint().exact().unwrap_or(u64::MAX)
-                    },
-                    Ordering::Relaxed,
-                );
-            })
-            .on_body_chunk(move |bytes: &Bytes, _: Duration, _: &Span| {
-                if chunks.remaining.load(Ordering::Relaxed) != u64::MAX {
-                    let _ =
-                        chunks
-                            .remaining
-                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                                n.checked_sub(bytes.len() as u64)
-                            });
-                }
-            })
-            .on_eos(move |_: Option<&HeaderMap>, _: Duration, _: &Span| eof.finish(End::Eof))
-            .on_failure(move |(): (), _: Duration, _: &Span| error.finish(End::Error));
-        let Ok(response) = REQUEST.scope(handle, service.oneshot(request)).await;
-        response.map(Body::new)
-    }
+            }
+            headers
+                .status
+                .store(response.status().as_u16(), Ordering::Relaxed);
+            headers.remaining.store(
+                if eof {
+                    0
+                } else {
+                    response.body().size_hint().exact().unwrap_or(u64::MAX)
+                },
+                Ordering::Relaxed,
+            );
+        })
+        .on_body_chunk(move |bytes: &Bytes, _: Duration, _: &Span| {
+            if chunks.remaining.load(Ordering::Relaxed) != u64::MAX {
+                let _ = chunks
+                    .remaining
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        n.checked_sub(bytes.len() as u64)
+                    });
+            }
+        })
+        .on_eos(move |_: Option<&HeaderMap>, _: Duration, _: &Span| eof.finish(End::Eof))
+        .on_failure(move |(): (), _: Duration, _: &Span| error.finish(End::Error));
+    let Ok(response) = REQUEST.scope(binding, service.oneshot(request)).await;
+    response.map(Body::new)
 }
 
 #[derive(Clone)]
 pub(crate) struct RequestHandle {
+    route: &'static str,
     ingress: Arc<Ingress>,
     id: u64,
 }
@@ -238,28 +369,30 @@ impl RequestHandle {
         self.ingress.clock.now_ms()
     }
 
-    fn offer(&self, update: impl FnOnce(&mut PrefillOfferWindow)) {
+    pub(crate) fn offer_exact(&self, tokens: usize) {
+        self.offer(PromptMeasure::Tokens(tokens));
+    }
+
+    pub(crate) fn offer(&self, measure: PromptMeasure) {
         let mut state = self.ingress.state.lock();
-        if let Some(live) = state.live.get_mut(&self.id) {
-            if !std::mem::replace(&mut live.offered, true) {
-                update(&mut state.window.prefill_offers);
+        let Some(live) = state.live.get_mut(&self.id) else {
+            return;
+        };
+        if live.offered.is_some() {
+            return;
+        }
+        live.offered = Some(measure);
+        for window in state.windows(self.route) {
+            let offered = &mut window.prefill_offers;
+            match measure {
+                PromptMeasure::Tokens(n) => {
+                    offered.exact_requests += 1;
+                    offered.exact_prompt_tokens += n as u64;
+                }
+                PromptMeasure::PureText => offered.pure_text_requests += 1,
+                PromptMeasure::Unknown => offered.unknown_requests += 1,
             }
         }
-    }
-    pub(crate) fn offer_exact(&self, tokens: usize) {
-        self.offer(|w| {
-            w.exact_requests += 1;
-            w.exact_prompt_tokens += tokens as u64;
-        });
-    }
-    pub(crate) fn offer_bytes(&self, bytes: usize) {
-        self.offer(|w| {
-            w.byte_proxy_requests += 1;
-            w.prompt_utf8_bytes += bytes as u64;
-        });
-    }
-    pub(crate) fn offer_unknown(&self) {
-        self.offer(|w| w.unknown_requests += 1);
     }
     pub(crate) fn generated_output_at(&self, at: u64) {
         let mut state = self.ingress.state.lock();
@@ -274,12 +407,14 @@ impl RequestHandle {
         let first = live.last_output_ms.replace(at).is_none();
         let slo = self.ingress.slo;
         live.violated |= elapsed > if first { slo.ttft_ms } else { slo.itl_ms };
-        if first {
-            &mut state.window.first_output
-        } else {
-            &mut state.window.output_gap
+        for window in state.windows(self.route) {
+            if first {
+                &mut window.first_output
+            } else {
+                &mut window.output_gap
+            }
+            .record(elapsed);
         }
-        .record(elapsed);
     }
 
     pub(crate) fn stream_started(&self) {
@@ -330,7 +465,9 @@ impl RequestHandle {
                 },
             }
         };
-        state.window.outcomes.record(outcome);
+        for window in state.windows(self.route) {
+            window.outcomes.record(outcome);
+        }
     }
 }
 
@@ -341,20 +478,31 @@ enum End {
 }
 
 struct Completion {
-    handle: RequestHandle,
+    binding: Arc<Binding>,
+    finished: AtomicBool,
     status: AtomicU16,
     remaining: AtomicU64,
 }
 impl Completion {
-    fn new(handle: RequestHandle) -> Self {
-        Self {
-            handle,
-            status: AtomicU16::new(0),
-            remaining: AtomicU64::new(u64::MAX),
-        }
-    }
     fn finish(&self, end: End) {
-        self.handle.finish(self.status.load(Ordering::Relaxed), end);
+        if self.finished.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let binding = &self.binding;
+        let status = self.status.load(Ordering::Relaxed);
+        if let Some(handle) = binding.handle.get() {
+            handle.finish(status, end);
+        } else if let Some(pending) = &binding.admission {
+            let outcome = binding.early_failure.lock().or(match (status, end) {
+                (408 | 504, _) => Some(Outcome::Timeout),
+                (400..=599, _) | (_, End::Error) => Some(Outcome::OtherFailure),
+                (_, End::Dropped) => Some(Outcome::Cancelled),
+                _ => None,
+            });
+            if let Some(outcome) = outcome {
+                pending.runtime.unattributed_outcome(pending.route, outcome);
+            }
+        }
     }
 }
 impl Drop for Completion {
@@ -365,21 +513,37 @@ impl Drop for Completion {
     }
 }
 
-pub(crate) struct WaitGuard(RequestHandle);
+pub(crate) enum WaitGuard {
+    Bound(RequestHandle),
+    Unbound(Arc<ScalingRuntime>, &'static str),
+}
 impl WaitGuard {
     fn new(handle: RequestHandle) -> Self {
         handle.update(|live| live.waiters += 1);
-        Self(handle)
+        Self::Bound(handle)
     }
 }
 impl Drop for WaitGuard {
     fn drop(&mut self) {
-        self.0.update(|live| live.waiters -= 1);
+        match self {
+            Self::Bound(h) => h.update(|live| live.waiters -= 1),
+            Self::Unbound(runtime, route) => runtime.unattributed_wait(route, false),
+        }
     }
 }
 
 pub(crate) fn enqueued() -> Option<WaitGuard> {
-    current().map(WaitGuard::new)
+    REQUEST
+        .try_with(|b| {
+            if let Some(handle) = b.handle.get() {
+                return Some(WaitGuard::new(handle.clone()));
+            }
+            let pending = b.admission.as_ref()?;
+            pending.runtime.unattributed_wait(pending.route, true);
+            Some(WaitGuard::Unbound(pending.runtime.clone(), pending.route))
+        })
+        .ok()
+        .flatten()
 }
 
 pub(crate) async fn observe_wait<F: Future>(future: F) -> F::Output {
@@ -449,12 +613,15 @@ mod tests {
             .observe(async {
                 let handle = current().unwrap();
                 handle.stream_started();
-                handle.offer_exact(9);
-                handle.offer_bytes(17);
+                handle.offer(PromptMeasure::Tokens(9));
+                handle.offer(PromptMeasure::PureText);
                 clock.advance(8);
                 handle.generated_output_at(clock.now_ms());
                 clock.advance(4);
-                assert_eq!(ingress.rotate().overdue_output_gap_now, 1);
+                let closed = ingress.rotate();
+                assert_eq!(closed.overdue_output_gap_now, 1);
+                assert_eq!(closed.prefill_offers.requests(), 1);
+                assert_eq!(closed.prefill_offers.exact_prompt_tokens, 9);
                 handle.generated_output_at(clock.now_ms());
                 handle.stream_completed();
                 let mut trailers = HeaderMap::new();
@@ -468,6 +635,8 @@ mod tests {
         assert_eq!(body.to_bytes(), "bytes");
         let window = ingress.rotate();
         assert_eq!(window.outcomes.violated, 1);
+        assert!(window.prefill_offers.non_text_carry);
+        assert!(!ingress.rotate().prefill_offers.non_text_carry);
         assert_eq!(window.output_gap.over(), 1);
         assert_eq!(window.live_end(), 0);
 

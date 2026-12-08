@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 
-use crate::protocols::prometheus_text::{for_each_sample, split_series_value};
+use crate::protocols::prometheus_text::split_series_value;
 
-use super::{EngineTelemetry, IntervalStatus, Limit, LimitSource, NativeHistogram, TokenDeltas};
+use super::{EngineTelemetry, IntervalStatus, NativeHistogram, TokenDeltas};
 
 /// Integer counters are often exported as decimal floats. Avoid rounding large
 /// counts through f64 when their integer text still encodes the exact value.
@@ -36,8 +36,8 @@ struct Counters {
     unknown_source: bool,
     generation: Option<u64>,
     finished: BTreeMap<String, u64>,
-    accepted: Option<u64>,
-    drafts: Option<u64>,
+    hits: Option<u64>,
+    queries: Option<u64>,
 }
 
 fn diff(now: Option<u64>, before: Option<u64>) -> Result<Option<u64>, ()> {
@@ -55,7 +55,7 @@ fn consistent(a: Option<u64>, b: Option<u64>) -> Result<Option<u64>, ()> {
 }
 
 impl Counters {
-    fn deltas(&self, before: &Self) -> Result<(TokenDeltas, Option<f64>), ()> {
+    fn deltas(&self, before: &Self) -> Result<TokenDeltas, ()> {
         let compute = diff(self.compute, before.compute)?;
         let local = diff(self.local_cache, before.local_cache)?;
         let external = diff(self.external, before.external)?;
@@ -80,6 +80,16 @@ impl Counters {
             return Err(());
         }
 
+        let local_compute = consistent(compute, total.zip(cached).map(|(t, c)| t - c))?;
+        if local_compute.zip(total).is_some_and(|(c, t)| c > t) {
+            return Err(());
+        }
+        let hits = diff(self.hits, before.hits)?;
+        let queries = diff(self.queries, before.queries)?;
+        if hits.zip(queries).is_some_and(|(h, q)| h > q) {
+            return Err(());
+        }
+
         // A growing finish-reason series must never mask a reset in a sibling.
         let mut finished = 0_u64;
         for (reason, value) in &self.finished {
@@ -90,22 +100,15 @@ impl Counters {
             }
         }
         let complete = !self.finished.is_empty() && self.finished.keys().eq(before.finished.keys());
-        let drafts = diff(self.drafts, before.drafts)?;
-        let accepted = diff(self.accepted, before.accepted)?;
-        let spec = accepted
-            .zip(drafts)
-            .filter(|(_, n)| *n != 0)
-            .map(|(a, n)| 1.0 + a as f64 / n as f64);
-        Ok((
-            TokenDeltas {
-                prompt_total_delta: total,
-                prompt_cached_delta: cached,
-                prompt_external_kv_delta: external,
-                generation_delta: diff(self.generation, before.generation)?,
-                finished_requests_delta: complete.then_some(finished),
-            },
-            spec,
-        ))
+        Ok(TokenDeltas {
+            prompt_total_delta: total,
+            prompt_cached_delta: cached,
+            prompt_local_compute_delta: local_compute,
+            prefix_hits_delta: hits,
+            prefix_queries_delta: queries,
+            generation_delta: diff(self.generation, before.generation)?,
+            finished_requests_delta: complete.then_some(finished),
+        })
     }
 }
 
@@ -113,7 +116,7 @@ impl Counters {
 struct Buckets(Vec<(f64, u64)>);
 
 impl Buckets {
-    fn insert(&mut self, labels: &HashMap<String, String>, value: &str) -> Result<(), ()> {
+    fn insert(&mut self, labels: &HashMap<&str, String>, value: &str) -> Result<(), ()> {
         let limit: f64 = labels.get("le").ok_or(())?.parse().map_err(|_| ())?;
         if limit.is_nan() || limit < 0.0 {
             return Err(());
@@ -163,7 +166,6 @@ pub(super) struct Sample {
     pub capacity: Option<u64>,
     pub kv_usage: Option<f64>,
     counters: Counters,
-    ttft: Buckets,
     itl: Buckets,
 }
 
@@ -171,7 +173,7 @@ impl Sample {
     fn record(
         &mut self,
         name: &str,
-        labels: &HashMap<String, String>,
+        labels: &HashMap<&str, String>,
         value: &str,
     ) -> Result<(), ()> {
         let c = &mut self.counters;
@@ -213,9 +215,8 @@ impl Sample {
                     Ok(())
                 }
             }
-            "vllm:spec_decode_num_accepted_tokens_total" => put(&mut c.accepted, count(value)?),
-            "vllm:spec_decode_num_drafts_total" => put(&mut c.drafts, count(value)?),
-            "vllm:time_to_first_token_seconds_bucket" => self.ttft.insert(labels, value),
+            "vllm:prefix_cache_hits_total" => put(&mut c.hits, count(value)?),
+            "vllm:prefix_cache_queries_total" => put(&mut c.queries, count(value)?),
             "vllm:inter_token_latency_seconds_bucket" => self.itl.insert(labels, value),
             _ => Ok(()),
         }
@@ -227,7 +228,6 @@ impl Sample {
                 .and_then(|n| n.checked_sub(capacity))
                 .ok_or(())?;
         }
-        self.ttft.validate()?;
         self.itl.validate()
     }
 
@@ -237,17 +237,14 @@ impl Sample {
         telemetry: &mut EngineTelemetry,
         start: u64,
     ) -> Result<(), ()> {
-        let (deltas, spec) = self.counters.deltas(&prev.counters)?;
-        let ttft = self.ttft.delta(&prev.ttft)?;
+        let deltas = self.counters.deltas(&prev.counters)?;
         let itl = self.itl.delta(&prev.itl)?;
-        if deltas == TokenDeltas::default() && spec.is_none() && ttft.is_none() && itl.is_none() {
+        if deltas == TokenDeltas::default() && itl.is_none() {
             return Ok(());
         }
         telemetry.interval_status = IntervalStatus::Observed;
         telemetry.interval_start_ms = Some(start);
         telemetry.token_deltas = (deltas != TokenDeltas::default()).then_some(deltas);
-        telemetry.spec_accept_length = spec;
-        telemetry.native_ttft = ttft;
         telemetry.native_itl = itl;
         Ok(())
     }
@@ -256,99 +253,68 @@ impl Sample {
 #[derive(Default)]
 pub(super) struct Scrape {
     pub samples: BTreeMap<usize, BTreeMap<String, Result<Sample, ()>>>,
-    cache_limits: BTreeMap<usize, Option<(Option<String>, Limit)>>,
-    pub process_started: Option<String>,
-}
-
-impl Scrape {
-    pub fn cache_limit(&self, rank: usize, model: &str) -> Option<Limit> {
-        let (label, limit) = self.cache_limits.get(&rank)?.as_ref()?;
-        label
-            .as_deref()
-            .is_none_or(|name| name == model)
-            .then_some(*limit)
-    }
-}
-
-fn cache_limit(labels: &HashMap<String, String>) -> Option<Limit> {
-    let positive = |key: &str| labels.get(key)?.parse::<u64>().ok().filter(|n| *n > 0);
-    let capacity = positive("kv_cache_size_tokens")
-        .or_else(|| positive("num_gpu_blocks")?.checked_mul(positive("block_size")?))?;
-    Limit::new(capacity, LimitSource::CacheConfig)
+    pub process_started: Option<f64>,
 }
 
 pub(super) fn parse(text: &str) -> Scrape {
     let mut result = Scrape::default();
     let mut process_starts = 0;
-    for line in text
-        .lines()
-        .map(str::trim)
-        .filter(|s| s.starts_with("vllm:") || s.starts_with("process_start_time_seconds"))
-    {
-        for_each_sample(line, |name, labels, value| {
-            if label_count(line) != Some(labels.len()) {
-                return;
+    for line in text.lines().map(str::trim) {
+        let Some((series, value)) = split_series_value(line) else {
+            continue;
+        };
+        if series == "process_start_time_seconds" || series == "process_start_time_seconds{}" {
+            process_starts += 1;
+            result.process_started = value
+                .parse::<f64>()
+                .ok()
+                .filter(|v| process_starts == 1 && v.is_finite() && *v > 0.0);
+            continue;
+        }
+        let Some((name, fields)) = series.split_once('{') else {
+            continue;
+        };
+        if !matches!(
+            name,
+            "vllm:num_requests_running"
+                | "vllm:num_requests_waiting"
+                | "vllm:num_requests_waiting_by_reason"
+                | "vllm:kv_cache_usage_perc"
+                | "vllm:prompt_tokens_total"
+                | "vllm:prompt_tokens_cached_total"
+                | "vllm:prompt_tokens_by_source_total"
+                | "vllm:generation_tokens_total"
+                | "vllm:request_success_total"
+                | "vllm:prefix_cache_hits_total"
+                | "vllm:prefix_cache_queries_total"
+                | "vllm:inter_token_latency_seconds_bucket"
+        ) {
+            continue;
+        }
+        let Some(labels) = parse_labels(fields) else {
+            continue;
+        };
+        let Some(rank) = labels
+            .get("engine")
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|r| r.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        let Some(model) = labels.get("model_name").filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let slot = result
+            .samples
+            .entry(rank)
+            .or_default()
+            .entry(model.clone())
+            .or_insert_with(|| Ok(Sample::default()));
+        if let Ok(sample) = slot {
+            if sample.record(name, &labels, value).is_err() {
+                *slot = Err(());
             }
-            if name == "process_start_time_seconds" && labels.is_empty() {
-                process_starts += 1;
-                result.process_started = (process_starts == 1)
-                    .then(|| value.parse::<f64>().ok())
-                    .flatten()
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .map(|v| v.to_string());
-                return;
-            }
-            let Some(rank) = labels
-                .get("engine")
-                .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|r| r.parse::<usize>().ok())
-            else {
-                return;
-            };
-            if name == "vllm:cache_config_info" {
-                let limit = (count(value) == Ok(1))
-                    .then(|| cache_limit(labels))
-                    .flatten()
-                    .map(|limit| (labels.get("model_name").cloned(), limit));
-                // Multiple declarations for one rank are ambiguous.
-                result
-                    .cache_limits
-                    .entry(rank)
-                    .and_modify(|v| *v = None)
-                    .or_insert(limit);
-                return;
-            }
-            if !matches!(
-                name,
-                "vllm:num_requests_running"
-                    | "vllm:num_requests_waiting"
-                    | "vllm:num_requests_waiting_by_reason"
-                    | "vllm:kv_cache_usage_perc"
-                    | "vllm:prompt_tokens_total"
-                    | "vllm:prompt_tokens_cached_total"
-                    | "vllm:prompt_tokens_by_source_total"
-                    | "vllm:generation_tokens_total"
-                    | "vllm:request_success_total"
-                    | "vllm:spec_decode_num_accepted_tokens_total"
-                    | "vllm:spec_decode_num_drafts_total"
-                    | "vllm:time_to_first_token_seconds_bucket"
-                    | "vllm:inter_token_latency_seconds_bucket"
-            ) {
-                return;
-            }
-            let Some(model) = labels.get("model_name").filter(|s| !s.is_empty()) else {
-                return;
-            };
-            let rank_models = result.samples.entry(rank).or_default();
-            let slot = rank_models
-                .entry(model.clone())
-                .or_insert_with(|| Ok(Sample::default()));
-            if let Ok(sample) = slot {
-                if sample.record(name, labels, value).is_err() {
-                    *slot = Err(());
-                }
-            }
-        });
+        }
     }
     for slot in result
         .samples
@@ -364,50 +330,35 @@ pub(super) fn parse(text: &str) -> Scrape {
     result
 }
 
-// The shared text reader collapses duplicate label names into its HashMap.
-// Count the raw fields, respecting escaped quotes and commas inside values,
-// so a second engine/model/source label cannot silently change attribution.
-fn label_count(line: &str) -> Option<usize> {
-    let (series, _) = split_series_value(line)?;
-    let Some((_, fields)) = series.split_once('{') else {
-        return Some(0);
-    };
-    let fields = fields.strip_suffix('}')?;
-    let mut count = 0;
-    let mut start = 0;
-    let mut quoted = false;
-    let mut escaped = false;
-    let valid_field = |field: &str| {
-        let (key, value) = field.split_once('=')?;
-        let value = value.trim();
-        (!key.trim().is_empty()
-            && value.len() >= 2
-            && value.starts_with('"')
-            && value.ends_with('"'))
-        .then_some(())
-    };
-    for (index, byte) in fields.bytes().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match byte {
-            b'\\' if quoted => escaped = true,
-            b'"' => quoted = !quoted,
-            b',' if !quoted => {
-                valid_field(&fields[start..index])?;
-                count += 1;
-                start = index + 1;
+/// Decode quoted Prometheus labels once, rejecting duplicate keys before attribution.
+fn parse_labels(fields: &str) -> Option<HashMap<&str, String>> {
+    let mut fields = fields.strip_suffix('}')?.trim();
+    let mut labels = HashMap::new();
+    while !fields.is_empty() {
+        let (key, tail) = fields.split_once('=')?;
+        let key = key.trim();
+        let mut chars = tail.trim_start().strip_prefix('"')?.chars();
+        let mut value = String::new();
+        loop {
+            match chars.next()? {
+                '"' => break,
+                '\\' => value.push(match chars.next()? {
+                    'n' => '\n',
+                    '"' => '"',
+                    '\\' => '\\',
+                    _ => return None,
+                }),
+                c => value.push(c),
             }
-            _ => {}
         }
+        if key.is_empty() || labels.insert(key, value).is_some() {
+            return None;
+        }
+        let rest = chars.as_str().trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        fields = rest.strip_prefix(',')?.trim_start();
     }
-    if quoted || escaped {
-        return None;
-    }
-    if !fields[start..].trim().is_empty() {
-        valid_field(&fields[start..])?;
-        count += 1;
-    }
-    Some(count)
+    Some(labels)
 }

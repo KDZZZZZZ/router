@@ -148,6 +148,12 @@ impl RouterManager {
         self.routers.len()
     }
 
+    pub(crate) fn pd_router(&self) -> Option<Arc<dyn RouterTrait>> {
+        self.routers
+            .get(&RouterId::new("http-pd".into()))
+            .map(|r| r.clone())
+    }
+
     /// Get router for a specific model based on worker types
     pub fn get_router_for_model(&self, model_id: &str) -> Option<Arc<dyn RouterTrait>> {
         // Query workers for this model from registry
